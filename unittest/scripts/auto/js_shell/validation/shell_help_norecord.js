@@ -12,6 +12,9 @@ PROPERTIES
       reports
             Gives access to built-in and user-defined reports.
 
+      versionWithUpdate
+            MySQL Shell version information, including the update component.
+
 FUNCTIONS
       addExtensionObjectMember(object, name, member[, definition])
             Adds a member to an extension object.
@@ -171,7 +174,7 @@ DESCRIPTION
       - defaultCompress: Enable compression in client/server protocol by
         default in global shell sessions.
       - defaultMode: shell mode to use when shell is started, allowed values:
-        "js", "py", "sql" or "none"
+        "js", "py" or "sql"
       - devapi.dbObjectHandles: true to enable schema collection and table name
         aliases in the db object, for DevAPI operations
       - history.autoSave: true to save command history when exiting the shell
@@ -1322,15 +1325,19 @@ SYNTAX
       shell.storeCredential(url[, password])
 
 WHERE
-      url: URL of the server for the password to be stored.
-      password: Password for the given URL.
+      url: URL of the server for the credential to be stored.
+      password: First-factor password string or password dictionary.
 
 DESCRIPTION
-      If password is not provided, displays password prompt.
+      If a required password is not provided, displays a password prompt.
 
-      If URL is already in storage, it's value is overwritten.
+      Passwords supplied in a password dictionary are stored for their
+      respective authentication factors.
 
-      URL needs to be in the following form: user@(host[:port]|socket).
+      If a credential is already in storage, its value is overwritten.
+
+      The URL must have the form user@(host[:port]|socket). A password
+      dictionary may contain password, password1, password2, and password3.
 
 EXCEPTIONS
       Throws ArgumentError if URL has invalid form.
@@ -1339,7 +1346,6 @@ EXCEPTIONS
 
       - if configured credential helper is invalid.
       - if storing the credential fails.
-
 //@<OUT> Help on storeSecret
 NAME
       storeSecret - Stores given secret using the configured helper.
@@ -1393,6 +1399,11 @@ The following options are valid for use either in a URI or in a dictionary:
   use TLS protocols up through TLSv1.2.
 - tls-version: List of protocols permitted for secure connections.
 - tls-ciphers: List of TLS v1.3 ciphers to use.
+- tls-kex: TLS key exchange groups to use. Expects a colon-separated list.
+- force-pqc: Require encrypted connections to use a PQC-compatible key
+  exchange. Boolean option, default value "false".
+- use-pqc-sign: Advertise PQC TLS handshake signature algorithms. Boolean
+  option, default value "false".
 - auth-method: Authentication method.
 - get-server-public-key: Request public key from the server required for RSA
   key pair-based password exchange. Use when connecting to MySQL 8.0 servers
@@ -1413,8 +1424,12 @@ The following options are valid for use either in a URI or in a dictionary:
 - net-buffer-length: The buffer size for TCP/IP and socket communication.
 - plugin-authentication-kerberos-client-mode: (Windows) Allows defining the
   kerberos client mode (SSPI, GSSAPI) when using kerberos authentication.
-- plugin-authentication-webauthn-device: Allows selecting the authentication
-  device used for client side webauthn authentication.
+- plugin-authentication-webauthn-device: Non-negative integer selecting the
+  authentication device used for client side webauthn authentication.
+- register-factor: Specifies authentication factors for which device
+  registration needs to be done.
+- plugin-authentication-webauthn-client-preserve-privacy: Boolean that enables
+  the use of discoverable credentials for client side webauthn authentication.
 - oci-config-file: Allows defining the OCI configuration file for OCI
   authentication.
 - authentication-oci-client-config-profile: Allows defining the OCI profile
@@ -1423,6 +1438,7 @@ The following options are valid for use either in a URI or in a dictionary:
   path to an OpenId Connect authorization token file when using OpenId Connect
   authentication.
 - client-interactive: Enable/disable interactive mode for the session.
+- can-handle-expired-passwords: Enable handling of expired account passwords.
 
 When these options are defined in a URI, their values must be URL encoded.
 
@@ -1433,7 +1449,20 @@ Base Connection Options
 - uri: a URI string.
 - scheme: the protocol to be used on the connection.
 - user: the MySQL user name to be used on the connection.
-- password: the password to be used on the connection.
+- password: the password for the first authentication factor. If omitted or set
+  to null, a stored first-factor password is used if available; otherwise, it
+  is prompted for.
+- no-password: if true, sets an empty first-factor password and prevents
+  prompting for it.
+- password1: alias for password. Takes precedence over password. If set to
+  null, a stored first-factor password is used if available; otherwise, it is
+  prompted for.
+- password2: the password for the second authentication factor. If omitted, no
+  password is requested for this factor. If set to null, a stored second-factor
+  password is used if available; otherwise, it is prompted for.
+- password3: the password for the third authentication factor. If omitted, no
+  password is requested for this factor. If set to null, a stored third-factor
+  password is used if available; otherwise, it is prompted for.
 - host: the hostname or IP address to be used on the connection.
 - port: the port to be used in a TCP connection.
 - socket: the socket file name to be used on a connection through unix sockets.
@@ -1645,7 +1674,6 @@ characters.
 
 If host is a literal IPv6 address with zone ID, the '%' character separating
 address from the zone ID needs to be URL encoded.
-
 //@<OUT> BUG28393119 UNABLE TO GET HELP ON CONNECTION DATA, after session
 Information about the data used to create sessions.
 
@@ -1677,6 +1705,11 @@ The following options are valid for use either in a URI or in a dictionary:
   use TLS protocols up through TLSv1.2.
 - tls-version: List of protocols permitted for secure connections.
 - tls-ciphers: List of TLS v1.3 ciphers to use.
+- tls-kex: TLS key exchange groups to use. Expects a colon-separated list.
+- force-pqc: Require encrypted connections to use a PQC-compatible key
+  exchange. Boolean option, default value "false".
+- use-pqc-sign: Advertise PQC TLS handshake signature algorithms. Boolean
+  option, default value "false".
 - auth-method: Authentication method.
 - get-server-public-key: Request public key from the server required for RSA
   key pair-based password exchange. Use when connecting to MySQL 8.0 servers
@@ -1697,8 +1730,12 @@ The following options are valid for use either in a URI or in a dictionary:
 - net-buffer-length: The buffer size for TCP/IP and socket communication.
 - plugin-authentication-kerberos-client-mode: (Windows) Allows defining the
   kerberos client mode (SSPI, GSSAPI) when using kerberos authentication.
-- plugin-authentication-webauthn-device: Allows selecting the authentication
-  device used for client side webauthn authentication.
+- plugin-authentication-webauthn-device: Non-negative integer selecting the
+  authentication device used for client side webauthn authentication.
+- register-factor: Specifies authentication factors for which device
+  registration needs to be done.
+- plugin-authentication-webauthn-client-preserve-privacy: Boolean that enables
+  the use of discoverable credentials for client side webauthn authentication.
 - oci-config-file: Allows defining the OCI configuration file for OCI
   authentication.
 - authentication-oci-client-config-profile: Allows defining the OCI profile
@@ -1707,6 +1744,7 @@ The following options are valid for use either in a URI or in a dictionary:
   path to an OpenId Connect authorization token file when using OpenId Connect
   authentication.
 - client-interactive: Enable/disable interactive mode for the session.
+- can-handle-expired-passwords: Enable handling of expired account passwords.
 
 When these options are defined in a URI, their values must be URL encoded.
 
@@ -1717,7 +1755,20 @@ Base Connection Options
 - uri: a URI string.
 - scheme: the protocol to be used on the connection.
 - user: the MySQL user name to be used on the connection.
-- password: the password to be used on the connection.
+- password: the password for the first authentication factor. If omitted or set
+  to null, a stored first-factor password is used if available; otherwise, it
+  is prompted for.
+- no-password: if true, sets an empty first-factor password and prevents
+  prompting for it.
+- password1: alias for password. Takes precedence over password. If set to
+  null, a stored first-factor password is used if available; otherwise, it is
+  prompted for.
+- password2: the password for the second authentication factor. If omitted, no
+  password is requested for this factor. If set to null, a stored second-factor
+  password is used if available; otherwise, it is prompted for.
+- password3: the password for the third authentication factor. If omitted, no
+  password is requested for this factor. If set to null, a stored third-factor
+  password is used if available; otherwise, it is prompted for.
 - host: the hostname or IP address to be used on the connection.
 - port: the port to be used in a TCP connection.
 - socket: the socket file name to be used on a connection through unix sockets.
@@ -1948,7 +1999,6 @@ The following topics were found at the SQL Syntax category:
 For help on a specific topic use: \? <topic>
 
 e.g.: \? ALTER TABLE
-
 //@<OUT> Help on connection attributes
 Connection Attributes
 
@@ -2039,6 +2089,11 @@ The following options are valid for use either in a URI or in a dictionary:
   use TLS protocols up through TLSv1.2.
 - tls-version: List of protocols permitted for secure connections.
 - tls-ciphers: List of TLS v1.3 ciphers to use.
+- tls-kex: TLS key exchange groups to use. Expects a colon-separated list.
+- force-pqc: Require encrypted connections to use a PQC-compatible key
+  exchange. Boolean option, default value "false".
+- use-pqc-sign: Advertise PQC TLS handshake signature algorithms. Boolean
+  option, default value "false".
 - auth-method: Authentication method.
 - get-server-public-key: Request public key from the server required for RSA
   key pair-based password exchange. Use when connecting to MySQL 8.0 servers
@@ -2059,8 +2114,12 @@ The following options are valid for use either in a URI or in a dictionary:
 - net-buffer-length: The buffer size for TCP/IP and socket communication.
 - plugin-authentication-kerberos-client-mode: (Windows) Allows defining the
   kerberos client mode (SSPI, GSSAPI) when using kerberos authentication.
-- plugin-authentication-webauthn-device: Allows selecting the authentication
-  device used for client side webauthn authentication.
+- plugin-authentication-webauthn-device: Non-negative integer selecting the
+  authentication device used for client side webauthn authentication.
+- register-factor: Specifies authentication factors for which device
+  registration needs to be done.
+- plugin-authentication-webauthn-client-preserve-privacy: Boolean that enables
+  the use of discoverable credentials for client side webauthn authentication.
 - oci-config-file: Allows defining the OCI configuration file for OCI
   authentication.
 - authentication-oci-client-config-profile: Allows defining the OCI profile
@@ -2069,6 +2128,7 @@ The following options are valid for use either in a URI or in a dictionary:
   path to an OpenId Connect authorization token file when using OpenId Connect
   authentication.
 - client-interactive: Enable/disable interactive mode for the session.
+- can-handle-expired-passwords: Enable handling of expired account passwords.
 
 When these options are defined in a URI, their values must be URL encoded.
 
@@ -2079,7 +2139,20 @@ Base Connection Options
 - uri: a URI string.
 - scheme: the protocol to be used on the connection.
 - user: the MySQL user name to be used on the connection.
-- password: the password to be used on the connection.
+- password: the password for the first authentication factor. If omitted or set
+  to null, a stored first-factor password is used if available; otherwise, it
+  is prompted for.
+- no-password: if true, sets an empty first-factor password and prevents
+  prompting for it.
+- password1: alias for password. Takes precedence over password. If set to
+  null, a stored first-factor password is used if available; otherwise, it is
+  prompted for.
+- password2: the password for the second authentication factor. If omitted, no
+  password is requested for this factor. If set to null, a stored second-factor
+  password is used if available; otherwise, it is prompted for.
+- password3: the password for the third authentication factor. If omitted, no
+  password is requested for this factor. If set to null, a stored third-factor
+  password is used if available; otherwise, it is prompted for.
 - host: the hostname or IP address to be used on the connection.
 - port: the port to be used in a TCP connection.
 - socket: the socket file name to be used on a connection through unix sockets.
@@ -2100,7 +2173,6 @@ ATTENTION: The connection options have precedence over options specified in the
 The connection options are case insensitive and can only be defined once.
 
 If an option is defined more than once, an error will be generated.
-
 //@<OUT> Help on connection types
 The options specified in the connection data determine the type of connection
 to be used.

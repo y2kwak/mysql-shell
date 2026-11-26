@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014, 2025, Oracle and/or its affiliates.
+ * Copyright (c) 2014, 2026, Oracle and/or its affiliates.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2.0,
@@ -140,6 +140,14 @@ class Shell_cmdline_options : public tests::Shell_base_test {
       return options->connection_options()
           .get_ssl_options()
           .get_tls_ciphersuites();
+    else if (option == "tls-kex")
+      return options->connection_options().get_ssl_options().get_tls_kex();
+    else if (option == "force-pqc")
+      return AS__STRING(
+          options->connection_options().get_ssl_options().get_force_pqc());
+    else if (option == "use-pqc-sign")
+      return AS__STRING(
+          options->connection_options().get_ssl_options().get_use_pqc_sign());
     else if (option == "uri")
       return options->connection_options().as_uri();
     else if (option == "result_format")
@@ -799,6 +807,16 @@ TEST_F(Shell_cmdline_options, default_values) {
       !options.connection_options().get_ssl_options().has_tls_version());
   EXPECT_FALSE(
       options.connection_options().get_ssl_options().has_tls_ciphersuites());
+
+  // WL17311-AUTO-03
+  EXPECT_FALSE(options.connection_options().get_ssl_options().has_tls_kex());
+  EXPECT_FALSE(options.connection_options().get_ssl_options().has_force_pqc());
+  EXPECT_FALSE(
+      options.connection_options().get_ssl_options().has_use_pqc_sign());
+  EXPECT_FALSE(options.connection_options().get_ssl_options().get_force_pqc());
+  EXPECT_FALSE(
+      options.connection_options().get_ssl_options().get_use_pqc_sign());
+
   EXPECT_FALSE(options.trace_protocol);
   EXPECT_TRUE(options.execute_statement.empty());
   EXPECT_TRUE(options.wizards);
@@ -817,6 +835,68 @@ TEST_F(Shell_cmdline_options, default_values) {
 #ifdef _WIN32
   EXPECT_FALSE(options.connection_options().has_kerberos_auth_mode());
 #endif
+}
+
+// WL17369-HLS-01: Option selection and extra-detail flags.
+TEST_F(Shell_cmdline_options, version_options) {
+  const struct {
+    std::vector<std::string> flags;
+    bool print_version;
+    bool with_update;
+    bool extra;
+  } cases[] = {
+      {{}, false, false, false},
+      {{"--version"}, true, false, false},
+      {{"-V"}, true, false, false},
+      {{"--version", "--version"}, true, false, true},
+      {{"-V", "-V"}, true, false, true},
+      {{"--version", "-V"}, true, false, true},
+      {{"--version-with-update"}, true, true, false},
+      {{"--version-with-update", "--version"}, true, true, true},
+      {{"--version", "--version-with-update"}, true, true, true},
+      {{"--version-with-update", "-V"}, true, true, true},
+      {{"-V", "--version-with-update"}, true, true, true},
+      {{"--version-with-update", "--version-with-update"}, true, true, true},
+      {{"--version", "--version-with-update", "--version"}, true, true, true}};
+
+  for (const auto &entry : cases) {
+    auto args = entry.flags;
+    args.insert(args.begin(), "mysqlsh");
+    std::vector<char *> argv;
+
+    for (auto &arg : args) {
+      argv.push_back(arg.data());
+    }
+
+    argv.push_back(nullptr);
+    SCOPED_TRACE(shcore::str_join(args, " "));
+    Shell_options options(args.size(), argv.data());
+    EXPECT_EQ(0, options.get().exit_code);
+    EXPECT_EQ(entry.print_version, options.action_print_version());
+    EXPECT_EQ(entry.with_update, options.action_print_version_with_update());
+    EXPECT_EQ(entry.extra, options.action_print_version_extra());
+  }
+}
+
+// WL17369-FR1-03: --version-with-update rejects an attached argument.
+TEST_F(Shell_cmdline_options, version_with_update_rejects_argument) {
+  char arg0[] = "mysqlsh";
+  char arg1[] = "--version-with-update=1";
+  char *argv[] = {arg0, arg1, nullptr};
+  Shell_options options(2, argv);
+  EXPECT_EQ(1, options.get().exit_code);
+}
+
+TEST_F(Shell_cmdline_options, default_mode_none_is_rejected) {
+  char arg0[] = "ut";
+  char arg1[] = "--js";
+  char *argv[] = {arg0, arg1, nullptr};
+
+  Shell_options cmd_options(2, argv);
+
+  EXPECT_THROW_LIKE(
+      cmd_options.set_and_notify("defaultMode", "none"), shcore::Exception,
+      "defaultMode: Valid values for shell mode are sql, js or py.");
 }
 
 TEST_F(Shell_cmdline_options, app) {
@@ -867,6 +947,26 @@ TEST_F(Shell_cmdline_options, app) {
                          !IS_NULLABLE);
   test_option_with_value("tls-ciphersuites", "", "some_value", "",
                          IS_CONNECTION_DATA, !IS_NULLABLE);
+
+  // WL17311-AUTO-03
+  test_option_with_value("tls-kex", "", "X25519MLKEM768:X25519", "",
+                         IS_CONNECTION_DATA, !IS_NULLABLE);
+  test_option_with_no_value("--force-pqc", "force-pqc", "1");
+  test_option_equal_value("force-pqc", "false", IS_CONNECTION_DATA, "force-pqc",
+                          "0");
+  test_option_with_no_value("--enable-force-pqc", "force-pqc", "1");
+  test_option_with_no_value("--disable-force-pqc", "force-pqc", "0");
+  test_option_with_no_value("--skip-force-pqc", "force-pqc", "0");
+  test_option_with_no_value("--use-pqc-sign", "use-pqc-sign", "1");
+  test_option_equal_value("use-pqc-sign", "false", IS_CONNECTION_DATA,
+                          "use-pqc-sign", "0");
+  test_option_with_no_value("--enable-use-pqc-sign", "use-pqc-sign", "1");
+  test_option_with_no_value("--disable-use-pqc-sign", "use-pqc-sign", "0");
+  test_option_with_no_value("--skip-use-pqc-sign", "use-pqc-sign", "0");
+  test_option_equal_invalid_value("force-pqc", "whatever",
+                                  "--force-pqc: Incorrect option value.\n");
+  test_option_equal_invalid_value("use-pqc-sign", "whatever",
+                                  "--use-pqc-sign: Incorrect option value.\n");
 
   test_option_with_value("execute", "e", "show databases;", "",
                          !IS_CONNECTION_DATA, !IS_NULLABLE,
@@ -1232,6 +1332,17 @@ TEST_F(Shell_cmdline_options, conflicts_output) {
                            "The acceptable values for the option "
                            "--result-format are: table, tabbed, vertical, "
                            "json, ndjson, json/raw, json/array, json/pretty\n");
+}
+
+TEST_F(Shell_cmdline_options, conflicts_passwords_from_stdin_and_no_wizard) {
+  char *argv[] = {const_cast<char *>("ut"),
+                  const_cast<char *>("--passwords-from-stdin"),
+                  const_cast<char *>("--nw"), nullptr};
+
+  test_conflicting_options(
+      "--passwords-from-stdin --nw", 3, argv,
+      "Conflicting options: --passwords-from-stdin cannot be used together "
+      "with --no-wizard.\n");
 }
 
 TEST_F(Shell_cmdline_options, override_port) {

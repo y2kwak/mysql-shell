@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014, 2025, Oracle and/or its affiliates.
+ * Copyright (c) 2014, 2026, Oracle and/or its affiliates.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2.0,
@@ -31,6 +31,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "commands/command_help.h"
@@ -47,6 +48,7 @@
 #include "modules/util/mod_util.h"
 #include "mysqlshdk/libs/db/connection_options.h"
 #include "mysqlshdk/libs/db/session.h"
+#include "mysqlshdk/libs/db/utils/utils.h"
 #include "mysqlshdk/libs/db/utils_error.h"
 #include "mysqlshdk/libs/utils/atomic_flag.h"
 #include "mysqlshdk/libs/utils/fault_injection.h"
@@ -1132,11 +1134,13 @@ std::shared_ptr<mysqlsh::ShellBaseSession> Mysql_shell::connect(
               std::to_string(new_session->get_connection_id());
     if (session_type == "Session") message += " (X protocol)";
     try {
-      message += "\nServer version: " +
-                 new_session->get_core_session()
-                     ->query("select concat(@@version, ' ', @@version_comment)")
-                     ->fetch_one()
-                     ->get_string(0);
+      const auto core_session = new_session->get_core_session();
+      const auto result = core_session->query(shcore::str_format(
+          "select concat(%s, ' ', @@version_comment)",
+          mysqlshdk::db::get_server_version_sql(core_session)));
+      const auto row = result->fetch_one_or_throw();
+
+      message += "\nServer version: " + row->get_string(0);
     } catch (const mysqlshdk::db::Error &e) {
       // ignore password expired errors
       if (e.code() == ER_MUST_CHANGE_PASSWORD) {
@@ -1592,6 +1596,16 @@ bool Mysql_shell::cmd_status(
         else
           println(shcore::str_format(format.c_str(), "SSL: ", "Not in use."));
 
+        if (status->has_key("TLS_KEY_EXCHANGE_ALGORITHM"))
+          println(shcore::str_format(
+              format.c_str(), "TLS key exchange algorithm: ",
+              (*status)["TLS_KEY_EXCHANGE_ALGORITHM"].descr(true).c_str()));
+
+        if (status->has_key("TLS_SIGNATURE_ALGORITHM"))
+          println(shcore::str_format(
+              format.c_str(), "TLS signature algorithm: ",
+              (*status)["TLS_SIGNATURE_ALGORITHM"].descr(true).c_str()));
+
         if (status->has_key("DELIMITER"))
           println(shcore::str_format(
               format.c_str(),
@@ -1610,6 +1624,19 @@ bool Mysql_shell::cmd_status(
           println(shcore::str_format(
               format.c_str(), "Client library: ",
               (*status)["CLIENT_LIBRARY"].descr(true).c_str()));
+
+        if (status->has_key("SERVER_INFO")) {
+          const auto server_info = status->get_string("SERVER_INFO");
+          constexpr std::string_view suffix = "-router";
+
+          if (shcore::str_endswith(server_info, suffix)) {
+            const auto router =
+                "MySQL Router " +
+                server_info.substr(0, server_info.size() - suffix.size());
+            println(
+                shcore::str_format(format.c_str(), "Router: ", router.c_str()));
+          }
+        }
 
         if (status->has_key("CONNECTION"))
           println(shcore::str_format(

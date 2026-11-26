@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014, 2025, Oracle and/or its affiliates.
+ * Copyright (c) 2014, 2026, Oracle and/or its affiliates.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2.0,
@@ -23,12 +23,16 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#ifdef HAVE_PYTHON
+// python_context.h includes Python.h, which has to be included first.
+#include "mysqlshdk/include/scripting/python_context.h"
+#endif
+
 #include "mysqlsh/cmdline_shell.h"
 #include "mysqlsh/json_shell.h"
 #include "mysqlshdk/include/shellcore/base_session.h"
 #include "mysqlshdk/include/shellcore/interrupt_helper.h"
 #include "mysqlshdk/include/shellcore/shell_init.h"
-#include "mysqlshdk/libs/db/mysql/auth_plugins/fido.h"
 #include "mysqlshdk/libs/textui/textui.h"
 #include "mysqlshdk/libs/utils/atomic_flag.h"
 #include "mysqlshdk/libs/utils/debug.h"
@@ -36,9 +40,6 @@
 #include "mysqlshdk/libs/utils/utils_general.h"
 #include "mysqlshdk/libs/utils/utils_path.h"
 #include "mysqlshdk/libs/utils/utils_string.h"
-#ifdef HAVE_PYTHON
-#include "mysqlshdk/include/scripting/python_context.h"
-#endif
 
 #include <sys/stat.h>
 #include <clocale>
@@ -249,13 +250,16 @@ static void handle_redirect(
   }
 }
 
-static std::string version_string(const char *argv0, bool extra) {
+static std::string version_string(const char *argv0, bool extra,
+                                  bool with_update) {
+  const auto *version = with_update ? shcore::get_long_version_with_update()
+                                    : shcore::get_long_version();
   std::string version_msg;
   version_msg.resize(1024);
 
   if (*MYSH_BUILD_ID && extra) {
     snprintf(&version_msg[0], version_msg.size(), "%s   %s - build %s", argv0,
-             shcore::get_long_version(), MYSH_BUILD_ID);
+             version, MYSH_BUILD_ID);
     version_msg.resize(strlen(&version_msg[0]));
     if (*MYSH_COMMIT_ID) {
       version_msg.append(" - commit_id ");
@@ -267,8 +271,7 @@ static std::string version_string(const char *argv0, bool extra) {
       version_msg.append(MYSH_PRODUCT_ID);
     }
   } else {
-    snprintf(&version_msg[0], version_msg.size(), "%s   %s", argv0,
-             shcore::get_long_version());
+    snprintf(&version_msg[0], version_msg.size(), "%s   %s", argv0, version);
     version_msg.resize(strlen(&version_msg[0]));
   }
   return version_msg;
@@ -429,16 +432,16 @@ int main(int argc, char **argv) {
       exit(1);
     }
   }
-#else
-  auto locale = std::setlocale(LC_ALL, "en_US.UTF-8");
-  // logger is not initialized yet here
-  if (!locale)
+#endif  // _WIN32
+
+  if (const auto locale = std::setlocale(LC_ALL, "en_US.UTF-8"); !locale) {
+    // logger is not initialized yet here
     fprintf(stderr, "Cannot set LC_ALL to locale en_US.UTF-8: %s\n",
             strerror(errno));
+  }
   // set the environment variable as well, this ensures that locale is not
   // reset using setlocale(LC_XXX, "") call by any of our dependencies
   shcore::setenv("LC_ALL", "en_US.UTF-8");
-#endif  // _WIN32
 
   mysqlsh::global_init();
 
@@ -479,7 +482,7 @@ int main(int argc, char **argv) {
 
   mysqlsh::Scoped_logger scoped_logger(logger);
 
-  log_info("%s", version_string(argv[0], true).c_str());
+  log_info("%s", version_string(argv[0], true, true).c_str());
   mysqlsh::Scoped_log_sql log_sql(std::make_shared<shcore::Log_sql>());
   shcore::current_log_sql()->push("main");
 
@@ -548,7 +551,8 @@ int main(int argc, char **argv) {
 
     if (shell_options->action_print_version()) {
       std::string version_msg =
-          version_string(argv[0], shell_options->action_print_version_extra());
+          version_string(argv[0], shell_options->action_print_version_extra(),
+                         shell_options->action_print_version_with_update());
 
 #ifdef ENABLE_SESSION_RECORDING
       version_msg.append(" + session_recorder");
@@ -590,27 +594,8 @@ int main(int argc, char **argv) {
                 "insecure.");
           }
 
-          std::function<void(std::shared_ptr<mysqlshdk::db::ISession>)>
-              extra_init;
-
-          if (!options.register_factor.empty()) {
-            extra_init =
-                [&options](std::shared_ptr<mysqlshdk::db::ISession> session) {
-                  auto mysql_session =
-                      std::dynamic_pointer_cast<mysqlshdk::db::mysql::Session>(
-                          session);
-
-                  if (mysql_session) {
-                    mysqlshdk::db::mysql::fido::register_device(
-                        mysql_session->get_handle(),
-                        options.register_factor.c_str());
-                  }
-                };
-          }
-
           // Connect to the requested instance
-          shell->connect(target, true, std::move(extra_init),
-                         !options.prompt_password);
+          shell->connect(target, true, {}, !options.prompt_password);
 
           // if protocol was auto-detected in 5.7 and turned out to be X
           // protocol, then recommend using --mysqlx. This is a problem in 5.7

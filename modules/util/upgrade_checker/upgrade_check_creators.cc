@@ -28,10 +28,15 @@
 #include <my_dbug.h>
 #include <mysqld_error.h>
 
+#include <algorithm>
+#include <array>
 #include <forward_list>
+#include <initializer_list>
+#include <iterator>
 #include <ranges>
 #include <regex>
 #include <set>
+#include <string_view>
 #include <vector>
 
 #include "modules/util/upgrade_checker/feature_life_cycle_check.h"
@@ -64,27 +69,61 @@ std::unique_ptr<Sql_upgrade_check> get_old_temporal_check() {
 
 std::unique_ptr<Sql_upgrade_check> get_reserved_keywords_check(
     const Upgrade_info &info) {
-  std::string keywords;
-  const auto add_keywords = [&keywords, &info](const char *v, const char *kws) {
-    Version kv(v);
-    if (info.server_version < kv && info.target_version >= kv) {
-      if (!keywords.empty()) keywords += ", ";
-      keywords += kws;
+  std::set<std::string_view> source_keywords;
+  std::set<std::string_view> target_keywords;
+  const auto add_keywords = [&](const char *v,
+                                std::initializer_list<std::string_view> kws,
+                                const char *max_v = nullptr) {
+    const Version min_version(v);
+    const Version max_version = max_v ? Version(max_v) : Version{};
+    const auto is_reserved = [&](const Version &version) {
+      return version >= min_version &&
+             (max_v == nullptr || version < max_version);
+    };
+
+    if (is_reserved(info.server_version)) {
+      source_keywords.insert(kws);
+    }
+
+    if (is_reserved(info.target_version)) {
+      target_keywords.insert(kws);
     }
   };
 
-  add_keywords("8.0.11",
-               "'ADMIN', 'CUBE', 'CUME_DIST', 'DENSE_RANK', 'EMPTY', 'EXCEPT', "
-               "'FIRST_VALUE', 'FUNCTION', 'GROUPING', 'GROUPS', 'JSON_TABLE', "
-               "'LAG', 'LAST_VALUE', 'LEAD', 'NTH_VALUE', 'NTILE', 'OF', "
-               "'OVER', 'PERCENT_RANK', 'PERSIST', 'PERSIST_ONLY', 'RANK', "
-               "'RECURSIVE', 'ROW', 'ROWS', 'ROW_NUMBER', 'SYSTEM', 'WINDOW'");
-  add_keywords("8.0.14", "'LATERAL'");
+  add_keywords(
+      "8.0.11",
+      {"ADMIN",        "CUBE",        "CUME_DIST",  "DENSE_RANK",   "EMPTY",
+       "EXCEPT",       "FIRST_VALUE", "FUNCTION",   "GROUPING",     "GROUPS",
+       "JSON_TABLE",   "LAG",         "LAST_VALUE", "LEAD",         "NTH_VALUE",
+       "NTILE",        "OF",          "OVER",       "PERCENT_RANK", "PERSIST",
+       "PERSIST_ONLY", "RANK",        "RECURSIVE",  "ROW",          "ROWS",
+       "ROW_NUMBER",   "SYSTEM",      "WINDOW"});
+  add_keywords("8.0.14", {"LATERAL"});
 
-  add_keywords("8.0.17", "'ARRAY' ,'MEMBER'");
-  add_keywords("8.0.31", "'FULL', 'INTERSECT'");
+  add_keywords("8.0.17", {"ARRAY", "MEMBER"});
+  add_keywords("8.0.31", {"FULL", "INTERSECT"});
+  add_keywords("8.2.0", {"PARALLEL"}, "8.4.11");
+  add_keywords("8.3.0", {"QUALIFY"});
+  add_keywords("8.4.0", {"MANUAL"}, "8.4.11");
+  add_keywords("8.4.0", {"TABLESAMPLE"});
+  add_keywords("9.0.0", {"MANUAL", "PARALLEL"}, "9.7.2");
+  add_keywords("9.2.0", {"LIBRARY"});
+  add_keywords("9.4.0", {"EXTERNAL"});
+  add_keywords("9.6.0", {"SETS"}, "9.7.0");
 
-  keywords = "(" + keywords + ");";
+  std::vector<std::string_view> new_keywords;
+  std::ranges::set_difference(target_keywords, source_keywords,
+                              std::back_inserter(new_keywords));
+
+  if (new_keywords.empty()) {
+    return std::make_unique<Sql_upgrade_check>(
+        ids::k_reserved_keywords_check, Category::SCHEMA,
+        std::vector<Check_query>{}, Upgrade_issue::WARNING);
+  }
+
+  const auto keywords =
+      "(" + shcore::str_join(new_keywords, ",", shcore::quote_sql_string) +
+      ");";
   return std::make_unique<Sql_upgrade_check>(
       ids::k_reserved_keywords_check, Category::SCHEMA,
       std::vector<Check_query>{
@@ -681,8 +720,10 @@ class Check_table_command : public Upgrade_check {
           });
     };
 
-    const std::unordered_map<std::string, Checker_cache::Table_info> *tables;
-    const std::unordered_map<std::string, Checker_cache::Table_info> *views;
+    const std::unordered_map<std::string, Checker_cache::Table_info> *tables =
+        nullptr;
+    const std::unordered_map<std::string, Checker_cache::Table_info> *views =
+        nullptr;
     {
       auto workers =
           context.make_worker_pool([&context](int current, int total) {
@@ -942,6 +983,149 @@ class Removed_functions_check : public Sql_upgrade_check {
 
 std::unique_ptr<Sql_upgrade_check> get_removed_functions_check() {
   return std::make_unique<Removed_functions_check>();
+}
+
+class Removed_legacy_hashing_functions_check : public Sql_upgrade_check {
+ public:
+  explicit Removed_legacy_hashing_functions_check(const Upgrade_info &info)
+      : Sql_upgrade_check(
+            ids::k_removed_legacy_hashing_functions_check, Category::SCHEMA,
+            {{"select table_schema, table_name, '', 'View', "
+              "UPPER(view_definition), 0, 0 from information_schema.views "
+              "where "
+              "<<schema_and_table_filter>>",
+              Upgrade_issue::Object_type::VIEW},
+             {"select routine_schema, routine_name, '', "
+              "IF(routine_type = 'FUNCTION', 'Function', 'Procedure'), "
+              "UPPER(routine_definition), "
+              "FIND_IN_SET('NO_BACKSLASH_ESCAPES', SQL_MODE), "
+              "FIND_IN_SET('ANSI_QUOTES', SQL_MODE) "
+              "from information_schema.routines where"
+              " <<schema_and_routine_filter>> and routine_definition is not "
+              "null and routine_body = 'SQL'",
+              Upgrade_issue::Object_type::ROUTINE},
+             {"select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, "
+              "IF(EXTRA LIKE '%VIRTUAL GENERATED%', "
+              "'Virtual generated column', 'Stored generated column'), "
+              "UPPER(GENERATION_EXPRESSION), 0, 0 from "
+              "information_schema.columns where "
+              "GENERATION_EXPRESSION <> '' and "
+              "<<schema_and_table_filter>>",
+              Upgrade_issue::Object_type::COLUMN},
+             {"select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, "
+              "'Column default', UPPER(COLUMN_DEFAULT), 0, 0 from "
+              "information_schema.columns where "
+              "COLUMN_DEFAULT is not null and "
+              "GENERATION_EXPRESSION = '' and "
+              "EXTRA LIKE '%DEFAULT_GENERATED%' and "
+              "<<schema_and_table_filter>>",
+              Upgrade_issue::Object_type::COLUMN},
+             {"select TRIGGER_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME, "
+              "'Trigger', UPPER(ACTION_STATEMENT), "
+              "FIND_IN_SET('NO_BACKSLASH_ESCAPES', SQL_MODE), "
+              "FIND_IN_SET('ANSI_QUOTES', SQL_MODE) from "
+              "information_schema.triggers where <<schema_and_trigger_filter>>",
+              Upgrade_issue::Object_type::TRIGGER},
+             {"select event_schema, event_name, '', 'Event', "
+              "UPPER(EVENT_DEFINITION), "
+              "FIND_IN_SET('NO_BACKSLASH_ESCAPES', SQL_MODE), "
+              "FIND_IN_SET('ANSI_QUOTES', SQL_MODE) "
+              "from information_schema.events where "
+              "<<schema_and_event_filter>>",
+              Upgrade_issue::Object_type::EVENT}},
+            Upgrade_issue::WARNING) {
+    if (info.server_version >= Version(8, 0, 13)) {
+      m_queries.emplace_back(
+          "select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, "
+          "'Functional index', UPPER(EXPRESSION), 0, 0 from "
+          "information_schema.statistics where EXPRESSION is not null and "
+          "<<schema_and_table_filter>>",
+          Upgrade_issue::Object_type::INDEX);
+    }
+
+    if (info.server_version >= Version(8, 0, 16)) {
+      m_queries.emplace_back(
+          "select tc.TABLE_SCHEMA, tc.TABLE_NAME, cc.CONSTRAINT_NAME, "
+          "'CHECK constraint', UPPER(cc.CHECK_CLAUSE), 0, 0 from "
+          "information_schema.CHECK_CONSTRAINTS cc "
+          "join information_schema.TABLE_CONSTRAINTS tc "
+          "on cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA "
+          "and cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME "
+          "where tc.CONSTRAINT_TYPE = 'CHECK' and "
+          "<<tc.schema_and_table_filter>>",
+          Upgrade_issue::Object_type::TABLE);
+    }
+  }
+
+  bool is_multi_lvl_check() const override { return true; }
+
+ protected:
+  Upgrade_issue parse_row(const std::vector<std::string> &,
+                          const mysqlshdk::db::IRow *row,
+                          Upgrade_issue::Object_type object_type) override {
+    const auto definition = row->get_string_view(4);
+    const bool no_backslash_escapes = row->get_int(5) != 0;
+    const bool ansi_quotes = row->get_int(6) != 0;
+    mysqlshdk::utils::SQL_iterator it{
+        definition, 0, true, false, no_backslash_escapes, ansi_quotes};
+
+    std::vector<std::string_view> flagged_functions;
+    std::string_view func;
+
+    while (!(func = it.next_sql_function()).empty()) {
+      const auto i = std::ranges::find(s_functions, func);
+      if (i != s_functions.end()) flagged_functions.emplace_back(*i);
+    }
+
+    if (flagged_functions.empty()) return {};
+
+    // Objects that block or brick the upgrade cannot be resolved post-upgrade:
+    // - Generated columns: loadable functions disallowed, table bricked
+    // - Functional indexes: server blocks upgrade
+    // - CHECK constraints: server blocks upgrade
+    // - DEFAULT expressions: server blocks upgrade
+    // Recoverable objects (upgrade succeeds, install component post-upgrade):
+    // - Views, routines, triggers, events
+    const bool is_recoverable =
+        object_type == Upgrade_issue::Object_type::VIEW ||
+        object_type == Upgrade_issue::Object_type::ROUTINE ||
+        object_type == Upgrade_issue::Object_type::TRIGGER ||
+        object_type == Upgrade_issue::Object_type::EVENT;
+
+    auto description = row->get_string(3);
+    description += " uses removed function";
+
+    if (flagged_functions.size() > 1) description += 's';
+
+    description += ' ';
+    description += shcore::str_join(flagged_functions, ", ");
+    description += " (consider using SHA2 or an alternative approach instead)";
+
+    auto res = create_issue();
+    res.schema = row->get_as_string(0);
+    res.table = row->get_as_string(1);
+    res.column = row->get_as_string(2);
+    res.description = std::move(description);
+    res.object_type = object_type;
+
+    // WARNING for views/routines/triggers/events (recoverable via component)
+    // ERROR for everything else (blocks upgrade or bricks the table)
+    res.level = is_recoverable ? Upgrade_issue::WARNING : Upgrade_issue::ERROR;
+
+    return res;
+  }
+
+ private:
+  static constexpr std::array<std::string_view, 3> s_functions{
+      "MD5",
+      "SHA1",
+      "SHA",
+  };
+};
+
+std::unique_ptr<Sql_upgrade_check> get_removed_legacy_hashing_functions_check(
+    const Upgrade_info &info) {
+  return std::make_unique<Removed_legacy_hashing_functions_check>(info);
 }
 
 class Groupby_asc_syntax_check : public Sql_upgrade_check {
@@ -1610,21 +1794,21 @@ class Deprecated_partition_temporal_delimiter_check : public Sql_upgrade_check {
       : Sql_upgrade_check(
             ids::k_deprecated_temporal_delimiter_check, Category::SCHEMA,
             std::vector<Check_query>{{
-                R"(select 
-p.table_schema, 
-p.table_name, 
-column_name, 
-CONCAT(' - partition ', 
-p.partition_name, ' uses deprecated temporal delimiters') AS message, 
-p.partition_expression, 
-p.partition_description 
-from 
+                R"(select
+p.table_schema,
+p.table_name,
+column_name,
+CONCAT(' - partition ',
+p.partition_name, ' uses deprecated temporal delimiters') AS message,
+p.partition_expression,
+p.partition_description
+from
 information_schema.partitions p
 left join information_schema.columns c
 on p.table_schema = c.table_schema and
-p.table_name = c.table_name and 
+p.table_name = c.table_name and
 p.partition_expression LIKE concat('%`', c.column_name, '`%')
-where 
+where
 <<p.schema_and_table_filter>> and (
 (not partition_description REGEXP ')" +
                     deprecated_delimiter_funcs::k_date_regex_multi_str +
@@ -1751,56 +1935,59 @@ std::unique_ptr<Upgrade_check> get_foreign_key_references_check() {
  * Last, the final part, produces from previous parts results a list of
  * constraints that have any (non zero) non unique keys .
  */
-R"(select 
-  fk.constraint_schema, 
+R"(select
+  fk.constraint_schema,
   fk.table_name,
   fk.constraint_name,
   fk.parent_fk_definition as fk_definition,
-  fk.REFERENCED_TABLE_NAME as target_table,
+  fk.target_table,
   '##fkToNonUniqueKey'
-from (select 
-      rc.constraint_schema, 
+from (select
+      rc.constraint_schema,
       rc.constraint_name,
       CONCAT(rc.table_name, '(', GROUP_CONCAT(kc.column_name order by kc.ORDINAL_POSITION),')') as parent_fk_definition,
       CONCAT(kc.REFERENCED_TABLE_SCHEMA,'.',kc.REFERENCED_TABLE_NAME, '(', GROUP_CONCAT(kc.REFERENCED_COLUMN_NAME order by kc.POSITION_IN_UNIQUE_CONSTRAINT),')') as target_fk_definition,
       rc.REFERENCED_TABLE_NAME,
+      CONCAT(kc.REFERENCED_TABLE_SCHEMA,'.',rc.REFERENCED_TABLE_NAME) as target_table,
       rc.table_name
-    from 
+    from
       information_schema.REFERENTIAL_CONSTRAINTS rc
-        join 
+        join
           information_schema.KEY_COLUMN_USAGE kc
-        on 
+        on
           rc.constraint_schema = kc.constraint_schema AND
           rc.constraint_name = kc.constraint_name AND
-          rc.constraint_schema = kc.REFERENCED_TABLE_SCHEMA AND
+          rc.UNIQUE_CONSTRAINT_SCHEMA = kc.REFERENCED_TABLE_SCHEMA AND
           rc.REFERENCED_TABLE_NAME = kc.REFERENCED_TABLE_NAME AND
           kc.REFERENCED_TABLE_NAME is not NULL AND
           kc.REFERENCED_COLUMN_NAME is not NULL
-    where 
-      <<schema_filter:rc.constraint_schema>> 
+    where
+      <<schema_filter:rc.constraint_schema>>
     group by
       rc.constraint_schema,
       rc.constraint_name,
       rc.table_name,
-      rc.REFERENCED_TABLE_NAME) fk
-  join (SELECT 
+      rc.REFERENCED_TABLE_NAME,
+      kc.referenced_table_schema) fk
+  join (SELECT
       CONCAT(table_schema,'.',table_name,'(',GROUP_CONCAT(column_name order by seq_in_index),')') as fk_definition,
       SUM(non_unique) as non_unique_count
-    FROM 
-      INFORMATION_SCHEMA.STATISTICS 
-    WHERE 
-      <<schema_filter:table_schema>> AND 
+    FROM
+      INFORMATION_SCHEMA.STATISTICS
+    WHERE
+      <<schema_filter_without_user_filters:table_schema>> AND
       sub_part IS NULL
-    GROUP BY 
+    GROUP BY
       table_schema, table_name, index_name) idx
-    on 
+    on
       fk.target_fk_definition = idx.fk_definition
   group by
     fk.constraint_schema,
     fk.constraint_name,
     fk.parent_fk_definition,
     fk.REFERENCED_TABLE_NAME,
-    fk.table_name
+    fk.table_name,
+    fk.target_table
   having
     SUM(idx.non_unique_count = 0) = 0 AND
     <<fk.schema_and_table_filter:constraint_schema:table_name>>
@@ -1824,7 +2011,7 @@ from (select
   fk.table_name,
   fk.constraint_name,
   fk_definition,
-  fk.referenced_table_name AS target_table,
+  CONCAT(fk.referenced_table_schema,'.',fk.referenced_table_name) AS target_table,
   '##fkToPartialKey'
 FROM (
   SELECT
@@ -1863,7 +2050,7 @@ LEFT JOIN (
     INFORMATION_SCHEMA.STATISTICS s
   WHERE
     s.sub_part IS NULL
-    AND <<schema_filter:table_schema>>
+    AND <<schema_filter_without_user_filters:table_schema>>
   GROUP BY
     s.table_schema,
     s.table_name,

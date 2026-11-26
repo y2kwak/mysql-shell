@@ -35,11 +35,13 @@
 #include "modules/mysqlxtest_utils.h"
 #include "mysqlshdk/include/shellcore/utils_help.h"
 #include "mysqlshdk/libs/db/utils/utils.h"
+#include "mysqlshdk/libs/parser/ddl/mysql_object_parser.h"
 #include "mysqlshdk/libs/parser/mysql_parser_utils.h"
 #include "mysqlshdk/libs/utils/utils_account.h"
 #include "mysqlshdk/libs/utils/utils_general.h"
 #include "mysqlshdk/libs/utils/utils_lexing.h"
 #include "mysqlshdk/libs/utils/utils_mysql_parsing.h"
+#include "mysqlshdk/libs/utils/utils_sqlstring.h"
 
 #include "errmsg.h"  // NOLINT
 namespace mysqlsh {
@@ -209,11 +211,17 @@ REGISTER_MODULE(Mysql, mysql) {
          "?password");
   expose("getSession", &Mysql::get_session, "connectionData", "?password");
 
-  expose("splitScript", &Mysql::split_script, "script");
-  expose("parseStatementAst", &Mysql::parse_statement_ast, "statement");
-  expose("tokenizeStatement", &Mysql::tokenize_statement, "statement");
+  expose("splitScript", &Mysql::split_script, "script", "?options");
+  expose("parseStatementAst", &Mysql::parse_statement_ast, "statement",
+         "?options");
+  expose("parseDataType", &Mysql::parse_data_type, "typeDefinition");
+  expose("parseDdlScript", &Mysql::parse_ddl_script, "script", "?options");
+  expose("tokenizeStatement", &Mysql::tokenize_statement, "statement",
+         "?options");
 
+  expose("quoteString", &Mysql::quote_string, "string");
   expose("quoteIdentifier", &Mysql::quote_identifier, "string");
+  expose("unquoteString", &Mysql::unquote_string, "string");
   expose("unquoteIdentifier", &Mysql::unquote_identifier, "string");
 
   expose("makeAccount", &Mysql::make_account, "user", "host");
@@ -317,17 +325,70 @@ std::shared_ptr<shcore::Object_bridge> Mysql::get_session(
 }
 #endif
 
+namespace {
+
+mysqlshdk::parser::Parser_config get_parser_config(
+    const shcore::Dictionary_t &options, bool default_ansi_quotes) {
+  mysqlshdk::parser::Parser_config config;
+  config.ansi_quotes = default_ansi_quotes;
+
+  if (!options) {
+    return config;
+  }
+
+  bool ansi_quotes = config.ansi_quotes;
+  bool no_backslash_escapes = config.no_backslash_escapes;
+
+  mysqlsh::Unpack_options unpacker(options);
+  unpacker.optional("ansiQuotes", &ansi_quotes)
+      .optional("noBackslashEscapes", &no_backslash_escapes)
+      .end("parser options");
+
+  config.ansi_quotes = ansi_quotes;
+  config.no_backslash_escapes = no_backslash_escapes;
+  return config;
+}
+
+mysqlshdk::parser::Parser_config get_tokenizer_config(
+    const shcore::Dictionary_t &options, bool default_ansi_quotes) {
+  mysqlshdk::parser::Parser_config config;
+  config.ansi_quotes = default_ansi_quotes;
+
+  if (!options) {
+    return config;
+  }
+
+  bool ansi_quotes = config.ansi_quotes;
+  bool no_backslash_escapes = config.no_backslash_escapes;
+
+  mysqlsh::Unpack_options unpacker(options);
+  unpacker.optional("ansiQuotes", &ansi_quotes)
+      .optional("noBackslashEscapes", &no_backslash_escapes)
+      .end("tokenizer options");
+
+  config.ansi_quotes = ansi_quotes;
+  config.no_backslash_escapes = no_backslash_escapes;
+  return config;
+}
+
+}  // namespace
+
 REGISTER_HELP_FUNCTION(splitScript, mysql);
 REGISTER_HELP_FUNCTION_TEXT(MYSQL_SPLITSCRIPT, R"*(
 Split a SQL script into individual statements.
 
 @param script A SQL script as a string containing multiple statements
+@param options Optional dictionary of parser options
 
 @returns A list of statements
 
 The default statement delimiter is `;` but it can be changed with the
 DELIMITER keyword, which must be followed by the delimiter character(s)
 and a newline.
+
+Supported options are:
+@li ansiQuotes: if true, treat `"` as an identifier quote
+@li noBackslashEscapes: if true, backslashes do not escape characters in strings
 )*");
 
 /**
@@ -337,13 +398,16 @@ and a newline.
  * $(MYSQL_SPLITSCRIPT)
  */
 #if DOXYGEN_JS
-Array splitScript(String script) {}
+Array splitScript(String script, Dictionary options) {}
 #elif DOXYGEN_PY
-list split_script(str script) {}
+list split_script(str script, dict options) {}
 #endif
-shcore::Value Mysql::split_script(const std::string &script) const {
+shcore::Value Mysql::split_script(const std::string &script,
+                                  const shcore::Dictionary_t &options) const {
   shcore::Array_t array = shcore::make_array();
-  for (auto s : mysqlshdk::utils::split_sql(script))
+  const auto config = get_parser_config(options, false);
+  for (auto s : mysqlshdk::utils::split_sql(script, config.ansi_quotes,
+                                            config.no_backslash_escapes))
     array->emplace_back(std::move(s));
   return shcore::Value(array);
 }
@@ -353,8 +417,13 @@ REGISTER_HELP_FUNCTION_TEXT(MYSQL_PARSESTATEMENTAST, R"*(
 Parse MySQL statements and return its AST representation.
 
 @param statements SQL statements to be parsed
+@param options Optional dictionary of parser options
 
 @returns AST encoded as a JSON structure
+
+Supported options are:
+@li ansiQuotes: if true, treat `"` as an identifier quote
+@li noBackslashEscapes: if true, backslashes do not escape characters in strings
 )*");
 
 /**
@@ -364,11 +433,12 @@ Parse MySQL statements and return its AST representation.
  * $(MYSQL_PARSESTATEMENTAST)
  */
 #if DOXYGEN_JS
-Dictionary parseStatementAst(String statements) {}
+Dictionary parseStatementAst(String statements, Dictionary options) {}
 #elif DOXYGEN_PY
-dict parse_statement_ast(str statements) {}
+dict parse_statement_ast(str statements, dict options) {}
 #endif
-shcore::Value Mysql::parse_statement_ast(const std::string &sql) const {
+shcore::Value Mysql::parse_statement_ast(
+    const std::string &sql, const shcore::Dictionary_t &options) const {
   class Listener : public mysqlshdk::parser::Parser_listener<shcore::Value> {
    public:
     Listener() : Parser_listener(&m_root) {}
@@ -422,9 +492,105 @@ shcore::Value Mysql::parse_statement_ast(const std::string &sql) const {
 
   Listener listener;
 
-  mysqlshdk::parser::traverse_script_ast(sql, {}, {}, &listener);
+  mysqlshdk::parser::traverse_script_ast(sql, get_parser_config(options, true),
+                                         {}, &listener);
 
   return listener.ast();
+}
+
+REGISTER_HELP_FUNCTION(parseDdlScript, mysql);
+REGISTER_HELP_FUNCTION_TEXT(MYSQL_PARSEDDLSCRIPT, R"*(
+Parse DDL statements and return the detected object changes.
+
+@param script SQL script with DDL statements
+@param options Optional dictionary of parser options
+
+@returns Dictionary with parsed DDL changes
+
+Supported options are:
+@li schema: default schema for unqualified object names
+@li ignoreErrors: if true, ignore statements that cannot be parsed
+@li version: MySQL server version to parse against; defaults to Shell version
+@li ansiQuotes: if true, treat `"` as an identifier quote. Default is false.
+@li noBackslashEscapes: if true, backslashes do not escape characters in strings.
+  Default is false.
+)*");
+
+/**
+ * \ingroup mysql
+ * $(MYSQL_PARSEDDLSCRIPT_BRIEF)
+ *
+ * $(MYSQL_PARSEDDLSCRIPT)
+ */
+#if DOXYGEN_JS
+Dictionary parseDdlScript(String script, Dictionary options) {}
+#elif DOXYGEN_PY
+dict parse_ddl_script(str script, dict options) {}
+#endif
+shcore::Value Mysql::parse_ddl_script(
+    const std::string &sql, const shcore::Dictionary_t &options) const {
+  std::string schema;
+  bool ignore_errors = false;
+  bool ansi_quotes = false;
+  bool no_backslash_escapes = false;
+  std::string version = mysqlshdk::utils::k_shell_version.get_full();
+
+  if (options) {
+    mysqlsh::Unpack_options unpacker(options);
+    unpacker.optional("schema", &schema)
+        .optional("ignoreErrors", &ignore_errors)
+        .optional("version", &version)
+        .optional("ansiQuotes", &ansi_quotes)
+        .optional("noBackslashEscapes", &no_backslash_escapes)
+        .end("DDL parser options");
+  }
+
+  const mysqlshdk::parser::Parser_context_config config{
+      mysqlshdk::utils::Version(version), ansi_quotes, no_backslash_escapes};
+  auto context = mysqlshdk::parser::create_parser_context(config);
+
+  return shcore::Value(
+      mysqlshdk::parser::parse_ddl_script(context, sql, schema, ignore_errors));
+}
+
+REGISTER_HELP_FUNCTION(parseDataType, mysql);
+REGISTER_HELP_FUNCTION_TEXT(MYSQL_PARSEDATATYPE, R"*(
+Parse a MySQL data type definition.
+
+@param typeDefinition MySQL data type definition
+
+@returns Dictionary with the parsed type, precision, scale, length, explicit
+parameters, and flags. Absent precision, scale, and length values are null.
+)*");
+
+/**
+ * \ingroup mysql
+ * $(MYSQL_PARSEDATATYPE_BRIEF)
+ *
+ * $(MYSQL_PARSEDATATYPE)
+ */
+#if DOXYGEN_JS
+Dictionary parseDataType(String typeDefinition) {}
+#elif DOXYGEN_PY
+dict parse_data_type(str typeDefinition) {}
+#endif
+shcore::Value Mysql::parse_data_type(const std::string &type_definition) const {
+  mysqlshdk::parser::Data_type_definition definition;
+  if (!mysqlshdk::parser::parse_type_definition(type_definition, &definition))
+    throw shcore::Exception::parser_error("Invalid data type definition");
+
+  const auto as_value = [](const std::optional<int> &value) {
+    return value ? shcore::Value(*value) : shcore::Value::Null();
+  };
+
+  auto flags = shcore::make_array();
+  for (const auto &flag : definition.flags) flags->emplace_back(flag);
+
+  return shcore::Value(shcore::make_dict(
+      "type", definition.type, "precision", as_value(definition.precision),
+      "scale", as_value(definition.scale), "length",
+      as_value(definition.length), "explicitParams", definition.explicit_params,
+      "flags", flags));
 }
 
 REGISTER_HELP_FUNCTION(tokenizeStatement, mysql);
@@ -432,8 +598,13 @@ REGISTER_HELP_FUNCTION_TEXT(MYSQL_TOKENIZESTATEMENT, R"*(
 Lexes a MySQL statement into a list of tokens.
 
 @param statement SQL statement to be tokenized
+@param options Optional dictionary of tokenizer options
 
 @returns A list of objects with type and token fields
+
+Supported options are:
+@li ansiQuotes: if true, treat `"` as an identifier quote
+@li noBackslashEscapes: if true, backslashes do not escape characters in strings
 )*");
 
 /**
@@ -443,13 +614,14 @@ Lexes a MySQL statement into a list of tokens.
  * $(MYSQL_TOKENIZESTATEMENT)
  */
 #if DOXYGEN_JS
-Array tokenizeStatement(String statement) {}
+Array tokenizeStatement(String statement, Dictionary options) {}
 #elif DOXYGEN_PY
-list tokenize_statement(str statement) {}
+list tokenize_statement(str statement, dict options) {}
 #endif
-shcore::Value Mysql::tokenize_statement(const std::string &sql) const {
+shcore::Value Mysql::tokenize_statement(
+    const std::string &sql, const shcore::Dictionary_t &options) const {
   shcore::Array_t tokens = shcore::make_array();
-  mysqlshdk::parser::Parser_config config;
+  const auto config = get_tokenizer_config(options, true);
 
   mysqlshdk::parser::tokenize_statement(
       sql, config, [&tokens](std::string_view type, std::string_view token) {
@@ -485,6 +657,30 @@ std::string Mysql::quote_identifier(const std::string &s) const {
   return shcore::quote_identifier(s);
 }
 
+REGISTER_HELP_FUNCTION(quoteString, mysql);
+REGISTER_HELP_FUNCTION_TEXT(MYSQL_QUOTESTRING, R"*(
+Quote a string as a MySQL string literal, escaping characters when needed.
+
+@param s the string value to be quoted
+
+@returns Quoted string
+)*");
+
+/**
+ * \ingroup mysql
+ * $(MYSQL_QUOTESTRING_BRIEF)
+ *
+ * $(MYSQL_QUOTESTRING)
+ */
+#if DOXYGEN_JS
+String quoteString(String s) {}
+#elif DOXYGEN_PY
+str quote_string(str s) {}
+#endif
+std::string Mysql::quote_string(const std::string &s) const {
+  return shcore::quote_sql_string(s);
+}
+
 REGISTER_HELP_FUNCTION(unquoteIdentifier, mysql);
 REGISTER_HELP_FUNCTION_TEXT(MYSQL_UNQUOTEIDENTIFIER, R"*(
 Unquote a MySQL identifier.
@@ -509,6 +705,31 @@ str unquote_identifier(str s) {}
 #endif
 std::string Mysql::unquote_identifier(const std::string &s) const {
   return shcore::unquote_identifier(s);
+}
+
+REGISTER_HELP_FUNCTION(unquoteString, mysql);
+REGISTER_HELP_FUNCTION_TEXT(MYSQL_UNQUOTESTRING, R"*(
+Unquote a MySQL string literal.
+
+@param s String to unquote
+
+@returns Unquoted string
+)*");
+
+/**
+ * \ingroup mysql
+ * $(MYSQL_UNQUOTESTRING_BRIEF)
+ *
+ * $(MYSQL_UNQUOTESTRING)
+ */
+#if DOXYGEN_JS
+String unquoteString(String s) {}
+#elif DOXYGEN_PY
+str unquote_string(str s) {}
+#endif
+std::string Mysql::unquote_string(const std::string &s) const {
+  if (s.empty()) return s;
+  return shcore::unquote_sql_string(s, s[0]);
 }
 
 REGISTER_HELP_FUNCTION(makeAccount, mysql);

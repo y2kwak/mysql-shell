@@ -36,24 +36,37 @@ FUNCTIONS
       make_account(user, host)
             Joins user and host into an quoted account string.
 
-      parse_statement_ast(statements)
+      parse_data_type(typeDefinition)
+            Parse a MySQL data type definition.
+
+      parse_ddl_script(script[, options])
+            Parse DDL statements and return the detected object changes.
+
+      parse_statement_ast(statements[, options])
             Parse MySQL statements and return its AST representation.
 
       quote_identifier(s)
             Quote a string as a MySQL identifier, escaping characters when
             needed.
 
+      quote_string(s)
+            Quote a string as a MySQL string literal, escaping characters when
+            needed.
+
       split_account(account)
             Splits account string into user and host.
 
-      split_script(script)
+      split_script(script[, options])
             Split a SQL script into individual statements.
 
-      tokenize_statement(statement)
+      tokenize_statement(statement[, options])
             Lexes a MySQL statement into a list of tokens.
 
       unquote_identifier(s)
             Unquote a MySQL identifier.
+
+      unquote_string(s)
+            Unquote a MySQL string literal.
 
 CLASSES
  - ClassicResult  Allows browsing through the result information after

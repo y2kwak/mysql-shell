@@ -138,12 +138,16 @@ class Shell_test_output_handler {
 
   virtual void TearDown() {}
 
-  static bool deleg_print(void *user_data, const char *text);
-  static bool deleg_print_error(void *user_data, const char *text);
-  static bool deleg_print_diag(void *user_data, const char *text);
+  static bool deleg_print(void *user_data, const char *text,
+                          const shcore::Dictionary_t &attributes);
+  static bool deleg_print_error(void *user_data, const char *text,
+                                const shcore::Dictionary_t &attributes);
+  static bool deleg_print_diag(void *user_data, const char *text,
+                               const shcore::Dictionary_t &attributes);
   static shcore::Prompt_result deleg_prompt(
       void *user_data, const char *prompt,
-      const shcore::prompt::Prompt_options &options, std::string *ret);
+      const shcore::prompt::Prompt_options &options,
+      const shcore::Dictionary_t &attributes, std::string *ret);
 
   shcore::Prompt_result do_prompt(bool is_password, const char *text,
                                   std::string *ret);
@@ -455,24 +459,6 @@ class Shell_core_test_wrapper : public tests::Shell_base_test {
 
   friend class mysqlsh::Test_debugger;
   friend class tests::Testutils;
-};
-
-/**
- * \ingroup UTFramework
- * Helper class to ease the creation of tests on the CRUD operations specially
- * on the chained methods
- */
-class Crud_test_wrapper : public ::Shell_core_test_wrapper {
- protected:
-  std::set<std::string> _functions;
-
-  // Sets the functions that will be available for chaining
-  // in a CRUD operation
-  void set_functions(const std::string &functions);
-
-  // Validates only the specified functions are available
-  // non listed functions are validated for unavailability
-  void ensure_available_functions(const std::string &functions);
 };
 
 #endif  // UNITTEST_TEST_UTILS_H_

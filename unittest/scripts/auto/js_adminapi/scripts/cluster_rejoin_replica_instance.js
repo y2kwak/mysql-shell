@@ -5,6 +5,7 @@
 //@<> Setup + Create cluster + add read-replicas
 var scene = new ClusterScenario([__mysql_sandbox_port1, __mysql_sandbox_port2], {"manualStartOnBoot": true});
 var session = scene.session
+var __version_with_update = get_server_version_with_update(session);
 var cluster = scene.cluster
 
 testutil.deploySandbox(__mysql_sandbox_port3, "root", {report_host: hostname});
@@ -393,14 +394,14 @@ EXPECT_NO_THROWS(function() { cluster.rejoinInstance(__endpoint4, {recoveryMetho
 
 CHECK_READ_REPLICA(__sandbox_uri4, cluster, [__endpoint1], __endpoint1);
 
-//@<> Test a failure due to version check of the donor {!__dbug_off}
+//@<> Test a failure due to version check of the donor {__dbug}
 session4 = mysql.getSession(__sandbox_uri4);
 session4.runSql("STOP replica");
 testutil.dbugSet("+d,dba_clone_version_check_fail");
 
 EXPECT_THROWS_TYPE(function() { cluster.rejoinInstance(__sandbox_uri4, {recoveryMethod: "clone", cloneDonor: __endpoint2}); }, "Cannot use recoveryMethod=clone because the selected donor is incompatible or no compatible donors are available due to version/platform incompatibilities.", "MYSQLSH");
 
-EXPECT_OUTPUT_CONTAINS(`WARNING: Clone-based recovery not available: Instance '${__endpoint2}' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (${__version})`);
+EXPECT_OUTPUT_CONTAINS(`WARNING: Clone-based recovery not available: Instance '${__endpoint2}' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (${__version_with_update})`);
 
 // Disable the debug trap so the command can succeed
 testutil.dbugSet("");
@@ -408,7 +409,7 @@ testutil.dbugSet("");
 EXPECT_NO_THROWS(function() { cluster.rejoinInstance(__endpoint4); });
 CHECK_READ_REPLICA(__sandbox_uri4, cluster, [__endpoint1], __endpoint1);
 
-//@<> Test a failure due to version check of the donor (automatic) {!__dbug_off}
+//@<> Test a failure due to version check of the donor (automatic) {__dbug}
 session4 = mysql.getSession(__sandbox_uri4);
 session4.runSql("STOP replica");
 session4.runSql("RESET " + get_reset_binary_logs_keyword());
@@ -416,7 +417,7 @@ testutil.dbugSet("+d,dba_clone_version_check_fail");
 
 EXPECT_THROWS(function() { cluster.rejoinInstance(__sandbox_uri4); }, "Instance provisioning required");
 
-EXPECT_OUTPUT_CONTAINS(`WARNING: Clone-based recovery not available: Instance '${__endpoint1}' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (${__version})`);
+EXPECT_OUTPUT_CONTAINS(`WARNING: Clone-based recovery not available: Instance '${__endpoint1}' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (${__version_with_update})`);
 
 // Disable the debug trap so the command can succeed
 testutil.dbugSet("");
@@ -435,7 +436,7 @@ session1.runSql("create schema if not exists testing");
 session1.runSql("create table if not exists testing.data (k int primary key auto_increment, v longtext)");
 session1.runSql("insert into testing.data values (default, repeat('#', 1000))");
 
-//@<> Attempt to rejoin a read-replica but with limited timeout {!__dbug_off}
+//@<> Attempt to rejoin a read-replica but with limited timeout {__dbug}
 testutil.dbugSet("+d,dba_sync_transactions_timeout");
 
 EXPECT_THROWS_TYPE(function() { cluster.rejoinInstance(__sandbox_uri4, {timeout: 1, recoveryMethod: "incremental"}); }, `Timeout reached waiting for all received transactions to be applied on instance '${hostname}:${__mysql_sandbox_port4}' (debug)`, "MYSQLSH");
@@ -449,7 +450,7 @@ testutil.dbugSet("");
 // Confirm the revert was done
 CHECK_READ_REPLICA(__sandbox_uri4, cluster, [], undefined, true, true);
 
-//@<> Attempt to rejoin a read-replica but with unlimited timeout {!__dbug_off}
+//@<> Attempt to rejoin a read-replica but with unlimited timeout {__dbug}
 EXPECT_NO_THROWS(function() { cluster.rejoinInstance(__sandbox_uri4, {timeout: 0, recoveryMethod: "incremental"}); });
 
 CHECK_READ_REPLICA(__sandbox_uri4, cluster, [__endpoint1], __endpoint1);

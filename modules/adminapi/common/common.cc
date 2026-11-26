@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016, 2024, Oracle and/or its affiliates.
+ * Copyright (c) 2016, 2026, Oracle and/or its affiliates.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2.0,
@@ -226,18 +226,17 @@ bool is_option_supported(
     throw std::runtime_error(shcore::str_format(
         "Unsupported server version '%s': AdminAPI operations in this version "
         "of MySQL Shell are supported on MySQL Server %s and above ",
-        version.get_full().c_str(),
+        version.get_full_with_update().c_str(),
         Precondition_checker::k_min_adminapi_server_version.get_short()
             .c_str()));
   }
 
-  if (version > Precondition_checker::k_max_adminapi_server_version) {
+  if (!mysqlshdk::utils::version::is_supported_server(version)) {
     throw std::runtime_error(shcore::str_format(
         "Unsupported server version '%s': AdminAPI operations in this version "
-        "of MySQL Shell support MySQL Server up to version %s",
-        version.get_full().c_str(),
-        Precondition_checker::k_max_adminapi_server_version.get_short()
-            .c_str()));
+        "of MySQL Shell support MySQL Server versions %s",
+        version.get_full_with_update().c_str(),
+        mysqlshdk::utils::version::supported_servers().c_str()));
   }
 
   return version >= opt_avail.support;

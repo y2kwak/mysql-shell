@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015, 2025, Oracle and/or its affiliates.
+ * Copyright (c) 2015, 2026, Oracle and/or its affiliates.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2.0,
@@ -31,6 +31,7 @@
 #include <type_traits>
 
 #include "mysqlshdk/include/scripting/python_object_wrapper.h"
+#include "mysqlshdk/include/scripting/types/cpp.h"
 #include "mysqlshdk/include/shellcore/console.h"
 #include "mysqlshdk/include/shellcore/scoped_contexts.h"
 #include "scripting/module_registry.h"
@@ -58,6 +59,17 @@ extern const char *g_mysqlsh_path;
 namespace shcore {
 
 namespace {
+
+bool lookup_member_in_dict(PyObject *dict, PyObject *name, bool *is_callable) {
+  if (!dict || !PyDict_Check(dict) || !name || !is_callable) return false;
+
+  auto *member = PyDict_GetItem(dict, name);  // borrowed reference
+  if (!member) return false;
+
+  *is_callable = PyCallable_Check(member);
+
+  return true;
+}
 
 void check_status(PyStatus status, const char *context) {
   assert(context);
@@ -460,38 +472,49 @@ Python_context::Python_context(bool redirect_stdio) {
 
   // add our bundled packages to sys.path
   {
-    PyObject *sys_path = PySys_GetObject("path");
-    auto add_path = [sys_path](const std::string &path) {
+    auto add_path = [](const std::string &path) {
+      PyObject *sys_path = PySys_GetObject("path");
       PyObject *tmp = PyString_FromString(path.c_str());
       PyList_Append(sys_path, tmp);
       Py_DECREF(tmp);
     };
 
-    auto python_packages_path = shcore::path::join_path(
-        shcore::get_library_folder(), "python-packages");
-
-    add_path(python_packages_path);
-
-    // also add any .zip modules
-    for (const auto &path : shcore::listdir(python_packages_path)) {
-      if (shcore::str_endswith(path, ".zip")) {
-        add_path(shcore::path::join_path(python_packages_path, path));
-      }
-    }
+    std::vector<std::string> python_packages_paths{shcore::path::join_path(
+        shcore::get_library_folder(), "python-packages")};
 
 #ifdef PYTHON_DEPS_PATH
-    // When python is bundled with the shell, the 3rd party dependencies are
-    // included on the site-packages folder and so automatically added to the
-    // PYTHONPATH.
-    // When python is not bundled, PYTHON_DEPS_PATH contains the folder where
-    // they are included on the shell package, adding to PYTHONPATH has to be
-    // done here.
-    python_packages_path =
-        shcore::path::join_path(shcore::get_library_folder(), PYTHON_DEPS_PATH);
-
-    // we're using wheels for the python deps, so just the root path is needed
-    add_path(python_packages_path);
+    // Bundled Python processes its own site-packages directory at startup.
+    // With system Python, we need to register the bundled dependencies here.
+    python_packages_paths.emplace_back(shcore::path::join_path(
+        shcore::get_library_folder(), PYTHON_DEPS_PATH));
 #endif
+
+    py::Release site{PyImport_ImportModule("site")};
+
+    if (!site) {
+      throw Exception::runtime_error("Unable to import Python site module: " +
+                                     fetch_and_clear_exception());
+    }
+
+    for (const auto &python_packages_path : python_packages_paths) {
+      add_path(python_packages_path);
+
+      // Preserve ZIP discovery and its precedence over paths from .pth files.
+      for (const auto &path : shcore::listdir(python_packages_path)) {
+        if (shcore::str_endswith(path, ".zip")) {
+          add_path(shcore::path::join_path(python_packages_path, path));
+        }
+      }
+
+      py::Release result{PyObject_CallMethod(site.get(), "addsitedir", "s",
+                                             python_packages_path.c_str())};
+
+      if (!result) {
+        throw Exception::runtime_error(
+            "Unable to process Python package path '" + python_packages_path +
+            "': " + fetch_and_clear_exception());
+      }
+    }
   }
 
   // register shell module
@@ -931,10 +954,84 @@ void Python_context::get_members_of(
     std::string s;
 
     if (m && pystring_to_string(m, &s) && !shcore::str_beginswith(s, "__")) {
-      py::Release mem{PyObject_GetAttrString(object, s.c_str())};
-      out_keys->push_back(std::make_pair(PyCallable_Check(mem.get()), s));
+      out_keys->push_back(
+          std::make_pair(is_member_callable(object, m.get()), s));
     }
   }
+}
+
+bool Python_context::is_member_callable(PyObject *object, PyObject *name) {
+  if (!object || !name) return false;
+
+  auto is_callable = false;
+
+  // Modules keep their exported members directly in the module dictionary.
+  if (PyModule_Check(object) &&
+      lookup_member_in_dict(PyModule_GetDict(object), name, &is_callable)) {
+    return is_callable;
+  }
+
+  // Type objects expose class members in tp_dict, while tp_mro below would
+  // only walk the metaclass hierarchy for them.
+  if (PyType_Check(object) &&
+      lookup_member_in_dict(reinterpret_cast<PyTypeObject *>(object)->tp_dict,
+                            name, &is_callable)) {
+    return is_callable;
+  }
+
+  // Shell object wrappers expose their dynamic methods through tp_getattro(),
+  // so they are not discoverable through the raw Python dictionaries below.
+  {
+    std::shared_ptr<Object_bridge> wrapped_object;
+
+    if (unwrap(object, wrapped_object)) {
+      if (auto cpp_object =
+              std::dynamic_pointer_cast<Cpp_object_bridge>(wrapped_object)) {
+        std::string member_name;
+
+        if (pystring_to_string(name, &member_name)) {
+          shcore::Scoped_naming_style ns(
+              shcore::NamingStyle::LowerCaseUnderscores);
+          return cpp_object->has_method_advanced(member_name);
+        }
+      }
+
+      PyErr_Clear();
+    }
+  }
+
+  // For regular instances, inspect the raw instance dictionary without
+  // invoking Python attribute resolution.
+  {
+    py::Release instance_dict{PyObject_GenericGetDict(object, nullptr)};
+
+    if (instance_dict &&
+        lookup_member_in_dict(instance_dict.get(), name, &is_callable)) {
+      return is_callable;
+    }
+
+    PyErr_Clear();
+  }
+
+  auto *mro = Py_TYPE(object)->tp_mro;
+
+  if (!mro || !PyTuple_Check(mro)) return false;
+
+  for (auto i = Py_ssize_t{0}, c = PyTuple_GET_SIZE(mro); i < c; ++i) {
+    auto *type = reinterpret_cast<PyTypeObject *>(PyTuple_GET_ITEM(mro, i));
+
+    if (lookup_member_in_dict(type->tp_dict, name, &is_callable)) {
+      return is_callable;
+    }
+  }
+
+  // fallback to fetching the value
+  py::Release member{PyObject_GetAttr(object, name)};
+
+  if (member) return PyCallable_Check(member.get());
+  PyErr_Clear();
+
+  return false;
 }
 
 std::vector<std::pair<bool, std::string>> Python_context::list_globals() {

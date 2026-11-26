@@ -1,4 +1,4 @@
-# Copyright (c) 2014, 2025, Oracle and/or its affiliates.
+# Copyright (c) 2014, 2026, Oracle and/or its affiliates.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License, version 2.0,
@@ -57,7 +57,7 @@ set(mysh_SRC
 
 IF(CMAKE_COMPILER_IS_GNUCXX)
   SET_SOURCE_FILES_PROPERTIES(${CMAKE_SOURCE_DIR}/ext/linenoise-ng/src/linenoise.cpp PROPERTIES COMPILE_FLAGS "-Wno-stringop-overflow")
-  SET_SOURCE_FILES_PROPERTIES(${CMAKE_SOURCE_DIR}/ext/linenoise-ng/src/ConvertUTF.cpp PROPERTIES COMPILE_FLAGS "-Wno-implicit-fallthrough")
+  SET_SOURCE_FILES_PROPERTIES(${CMAKE_SOURCE_DIR}/ext/linenoise-ng/src/ConvertUTF.cpp PROPERTIES COMPILE_FLAGS "-Wno-implicit-fallthrough -Wno-array-bounds")
 ENDIF()
 
 IF(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -139,7 +139,7 @@ IF(WITH_TESTS)
 ENDIF()
 
 ### Bundling of OpenSSL libraries (if needed)
-if(BUNDLED_OPENSSL)
+if(BUNDLED_OPENSSL AND NOT WITH_PARFAIT)
   IF(WIN32)
     SET(OPENSSL_LIBS "${HAVE_CRYPTO_DLL}" "${HAVE_OPENSSL_DLL}")
   ELSE()
@@ -224,7 +224,6 @@ IF(HAVE_PYTHON)
       )
     ENDIF()
   elseif(BUNDLED_PYTHON_DIR)
-    set(WRITE_RPATH TRUE)
     set(EXTRA_COPY_COMMANDS "")
 
     if(BUNDLED_SHARED_PYTHON)
@@ -232,7 +231,6 @@ IF(HAVE_PYTHON)
         set(_PYTHON_SHARED_LIB "${PYTHON_LIBRARIES}")
 
         # add rpath to allow python executable to import dylibs
-        set(WRITE_RPATH FALSE)
         set(EXTRA_COPY_COMMANDS COMMAND install_name_tool -add_rpath "@executable_path/.." "${CMAKE_BINARY_DIR}/${INSTALL_LIBDIR}/bin/python${PYTHONLIBS_MAJOR_MINOR}")
       else()
         file(GLOB _PYTHON_SHARED_LIB "${PYTHON_LIBRARIES}.*")
@@ -249,7 +247,6 @@ IF(HAVE_PYTHON)
           BINARIES "${_PYTHON_SHARED_LIB}"
           DESTINATION "${INSTALL_LIBDIR}"
           TARGET mysqlsh
-          WRITE_RPATH FALSE
           EXTRA_COPY_COMMANDS ${LIB_EXTRA_COPY_COMMANDS}
       )
     endif()
@@ -259,7 +256,6 @@ IF(HAVE_PYTHON)
         BINARIES "${PYTHON_EXECUTABLE}"
         DESTINATION "${INSTALL_LIBDIR}/bin"
         TARGET mysqlsh
-        WRITE_RPATH ${WRITE_RPATH}
         EXTRA_COPY_COMMANDS ${EXTRA_COPY_COMMANDS}
     )
 
@@ -429,7 +425,6 @@ IF(BUNDLED_ANTLR_DIR)
       BINARIES ${_ANTLR4_SHARED_LIB}
       DESTINATION "${INSTALL_LIBDIR}"
       TARGET mysqlsh
-      WRITE_RPATH FALSE
   )
 ENDIF()
 
@@ -484,6 +479,5 @@ IF (JIT_EXECUTOR_LIB)
       BINARIES "${INSTALL_JIT_EXECUTOR_LIBRARY}"
       DESTINATION "${INSTALL_LIBDIR}"
       TARGET mysqlsh
-      WRITE_RPATH FALSE
   )
 ENDIF()

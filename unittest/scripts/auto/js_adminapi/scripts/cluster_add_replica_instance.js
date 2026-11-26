@@ -22,6 +22,7 @@ function stop_replica(session) {
 //@<> Setup + Create cluster
 var scene = new ClusterScenario([__mysql_sandbox_port1], {"manualStartOnBoot": true});
 var session = scene.session
+var __version_with_update = get_server_version_with_update(session);
 var cluster = scene.cluster
 
 testutil.deploySandbox(__mysql_sandbox_port2, "root", {report_host: hostname});
@@ -561,37 +562,37 @@ shell.options.useWizards=1;
 testutil.expectPrompt("Please select a recovery method [C]lone/[A]bort (default Clone): ", "a");
 EXPECT_THROWS(function() { cluster.addReplicaInstance(__sandbox_uri4); }, "Cancelled");
 
-//@<> Attempt to add an instance as read-replica when binlogs were purged in the cluster and recoveryMethod: auto but there are no compatible clone donors - interactive {!__dbug_off}
+//@<> Attempt to add an instance as read-replica when binlogs were purged in the cluster and recoveryMethod: auto but there are no compatible clone donors - interactive {__dbug}
 testutil.dbugSet("+d,dba_clone_version_check_fail");
 
 EXPECT_THROWS(function() { cluster.addReplicaInstance(__sandbox_uri4); }, "Instance provisioning required");
 
-EXPECT_OUTPUT_CONTAINS(`WARNING: Clone-based recovery not available: Instance '${__endpoint1}' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (${__version})`);
+EXPECT_OUTPUT_CONTAINS(`WARNING: Clone-based recovery not available: Instance '${__endpoint1}' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (${__version_with_update})`);
 
 testutil.assertNoPrompts(); // No prompts
 
-//@<> Attempt to add an instance as read-replica when binlogs were purged in the cluster and recoveryMethod: auto but there are no compatible clone donors - non-interactive {!__dbug_off}
+//@<> Attempt to add an instance as read-replica when binlogs were purged in the cluster and recoveryMethod: auto but there are no compatible clone donors - non-interactive {__dbug}
 shell.options.useWizards=0;
 
 EXPECT_THROWS(function() { cluster.addReplicaInstance(__sandbox_uri4); }, "Instance provisioning required");
 
-EXPECT_OUTPUT_CONTAINS(`WARNING: Clone-based recovery not available: Instance '${__endpoint1}' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (${__version})`);
+EXPECT_OUTPUT_CONTAINS(`WARNING: Clone-based recovery not available: Instance '${__endpoint1}' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (${__version_with_update})`);
 
 testutil.dbugSet("");
 
 // --- cloneDonor tests
 
-//@<> addReplicaInstance: recoveryMethod: clone, automatic donor not valid {!__dbug_off}
+//@<> addReplicaInstance: recoveryMethod: clone, automatic donor not valid {__dbug}
 testutil.dbugSet("+d,dba_clone_version_check_fail");
 
-EXPECT_THROWS_TYPE(function() { cluster.addReplicaInstance(__sandbox_uri4, {recoveryMethod: "clone"}); }, "Instance '" + __endpoint1 + "' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (" + __version + ").", "MYSQLSH");
+EXPECT_THROWS_TYPE(function() { cluster.addReplicaInstance(__sandbox_uri4, {recoveryMethod: "clone"}); }, "Instance '" + __endpoint1 + "' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (" + __version_with_update + ").", "MYSQLSH");
 
-//@<> addReplicaInstance: recoveryMethod: clone, cloneDonor not valid {!__dbug_off}
-EXPECT_THROWS_TYPE(function() { cluster.addReplicaInstance(__sandbox_uri4, {recoveryMethod: "clone", cloneDonor: __endpoint2}); }, "Instance '" + __endpoint2 + "' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (" + __version + ").", "MYSQLSH");
+//@<> addReplicaInstance: recoveryMethod: clone, cloneDonor not valid {__dbug}
+EXPECT_THROWS_TYPE(function() { cluster.addReplicaInstance(__sandbox_uri4, {recoveryMethod: "clone", cloneDonor: __endpoint2}); }, "Instance '" + __endpoint2 + "' cannot be a donor because its version (8.0.17) isn't compatible with the recipient's (" + __version_with_update + ").", "MYSQLSH");
 
 testutil.dbugSet("");
 
-//@<> addReplicaInstance: recoveryMethod: clone, cloneDonor valid {!__dbug_off}
+//@<> addReplicaInstance: recoveryMethod: clone, cloneDonor valid {__dbug}
 EXPECT_NO_THROWS(function() { cluster.addReplicaInstance(__sandbox_uri4, {recoveryMethod: "clone", cloneDonor: __endpoint3}); });
 
 EXPECT_OUTPUT_CONTAINS(`NOTE: ${hostname}:${__mysql_sandbox_port4} is being cloned from ${hostname}:${__mysql_sandbox_port3}`)
@@ -605,9 +606,13 @@ reset_instance(session4);
 
 // --- timeout tests
 
-// FR1.3.6: `timeout`: maximum number of seconds to wait for the instance to sync up with the PRIMARY after it's provisioned and the replication channel is established. If reached, the operation is rolled-back. Default is unlimited (zero).
+// FR1.3.6: `timeout`: maximum number of seconds to wait for the instance to
+// sync up with the PRIMARY after it's provisioned and the replication channel
+// is established. If reached, rollback is attempted. Configuration changes are
+// reverted, but the target may already have applied replicated transactions, so
+// manual cleanup is required before reuse.
 
-//@<> Attempt to add a read-replica but with limited timeout {!__dbug_off}
+//@<> Attempt to add a read-replica but with limited timeout {__dbug}
 
 // Re-create cluster
 scene.destroy();
@@ -622,18 +627,18 @@ session.runSql("create table if not exists testing.data (k int primary key auto_
 session.runSql("insert into testing.data values (default, repeat('#', 1000))");
 
 testutil.dbugSet("+d,dba_sync_transactions_timeout");
-EXPECT_THROWS_TYPE(function() { cluster.addReplicaInstance(__sandbox_uri4, {timeout: 1, recoveryMethod: "incremental"}); }, `Timeout reached waiting for all received transactions to be applied on instance '${hostname}:${__mysql_sandbox_port4}' (debug)`, "MYSQLSH");
+EXPECT_THROWS_TYPE(function() { cluster.addReplicaInstance(__sandbox_uri4, {timeout: 1, recoveryMethod: "incremental"}); }, `The Read-Replica setup timed out while waiting for replicated transactions to be applied on target instance '${hostname}:${__mysql_sandbox_port4}'. The configuration changes were reverted, but the target may already contain replicated transactions from the cluster and may not be back to its original pre-operation state.`, "MYSQLSH");
 
+EXPECT_OUTPUT_CONTAINS(`Timeout reached waiting for all received transactions to be applied on instance '${hostname}:${__mysql_sandbox_port4}' (debug)`);
 EXPECT_OUTPUT_CONTAINS("WARNING: The Read-Replica failed to synchronize its transaction set with the Cluster. You may increase or disable the transaction sync timeout with the option 'timeout'");
 EXPECT_OUTPUT_CONTAINS("NOTE: Reverting changes...");
-EXPECT_OUTPUT_CONTAINS("Changes successfully reverted.");
+EXPECT_OUTPUT_NOT_CONTAINS("Changes successfully reverted.");
 
 testutil.dbugSet("");
 
-//@<> Attempt to add a read-replica but with unlimited timeout {!__dbug_off}
-EXPECT_NO_THROWS(function() { cluster.addReplicaInstance(__sandbox_uri4, {timeout: 0, recoveryMethod: "incremental"}); });
-
-CHECK_READ_REPLICA(__sandbox_uri4, cluster, "primary", __endpoint1);
+// No retry here: after a timeout that already advanced the target GTID state,
+// the operation must fail hard and require manual cleanup instead of pretending
+// the instance can be safely reused.
 
 //@<> Cleanup
 scene.destroy();

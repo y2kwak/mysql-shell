@@ -172,7 +172,8 @@ enum class OperatingSystem {
   LINUX,
   WINDOWS_OS,  // WINDOWS conflicts with a zlib #define
   MACOS,
-  SOLARIS
+  SOLARIS,
+  FREEBSD,
 };
 std::string SHCORE_PUBLIC to_string(OperatingSystem os_type);
 
@@ -271,7 +272,8 @@ std::string SHCORE_PUBLIC unquote_identifier(std::string_view str,
                                              bool allow_ansi_quotes = false);
 
 std::string SHCORE_PUBLIC unquote_sql_string(std::string_view str,
-                                             char quote = '\'');
+                                             char quote = '\'',
+                                             bool no_backslash_escapes = false);
 
 /**
  * Check whether a variable is enabled in @@session_track_system_variables,
@@ -325,6 +327,13 @@ std::string SHCORE_PUBLIC get_machine_type();
  * @return version string
  */
 const char *SHCORE_PUBLIC get_long_version();
+
+/**
+ * Same as get_long_version(), but additionally includes the update component.
+ *
+ * @return version string
+ */
+const char *SHCORE_PUBLIC get_long_version_with_update();
 
 #ifdef _WIN32
 

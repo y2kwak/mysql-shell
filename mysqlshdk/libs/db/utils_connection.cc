@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014, 2025, Oracle and/or its affiliates.
+ * Copyright (c) 2014, 2026, Oracle and/or its affiliates.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2.0,
@@ -42,6 +42,11 @@ const std::set<std::string> db_connection_attributes = {
     kSchema,
     kUser,
     kPassword,
+    kPassword1,
+    kPassword2,
+    kPassword3,
+    kNoPassword,
+    kRegisterFactor,
     kSslCa,
     kSslCaPath,
     kSslCert,
@@ -51,6 +56,9 @@ const std::set<std::string> db_connection_attributes = {
     kSslCipher,
     kSslTlsVersion,
     kSslTlsCiphersuites,
+    kSslTlsKex,
+    kSslForcePqc,
+    kSslUsePqcSign,
     kSslMode,
     kAuthMethod,
     kGetServerPublicKey,
@@ -68,7 +76,10 @@ const std::set<std::string> db_connection_attributes = {
     kOciConfigFile,
     kOciAuthenticationClientConfigProfile,
     kOpenIdConnectAuthenticationClientTokenFile,
-    kWebauthnClientDeviceIndex};
+    kWebauthnClientPreservePrivacy,
+    kWebauthnClientDeviceIndex,
+    kClientInteractive,
+    kCanHandleExpiredPasswords};
 
 const std::array<std::string, 6> ssl_modes = {"",
                                               kSslModeDisabled,

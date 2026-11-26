@@ -52,6 +52,7 @@ using namespace shcore;
 
 extern "C" const char *g_test_home;
 extern bool g_generate_validation_file;
+extern bool g_merge_validation_file;
 extern int g_test_script_timeout;
 extern std::set<int> g_break;
 
@@ -78,7 +79,8 @@ class TestResultCatcher : public ::testing::EmptyTestEventListener {
 
 //-----------------------------------------------------------------------------
 
-static bool do_print(void * /* udata */, const char *s) {
+static bool do_print(void * /* udata */, const char *s,
+                     const shcore::Dictionary_t & /*attributes*/) {
   printf("%s", s);
   fflush(stdout);
   return true;
@@ -87,7 +89,7 @@ static bool do_print(void * /* udata */, const char *s) {
 static shcore::Prompt_result do_prompt(
     void * /* udata */, const char *prompt,
     const shcore::prompt::Prompt_options & /*options*/,
-    std::string *ret_input) {
+    const shcore::Dictionary_t & /*attributes*/, std::string *ret_input) {
   printf("%s", prompt);
   fflush(stdout);
   std::cin >> *ret_input;
@@ -389,7 +391,7 @@ Shell_script_tester::Shell_script_tester() {
 }
 
 void Shell_script_tester::SetUp() {
-  Crud_test_wrapper::SetUp();
+  Shell_core_test_wrapper::SetUp();
 
   if (_options->trace_protocol) {
     // Redirect cout
@@ -410,7 +412,7 @@ void Shell_script_tester::TearDown() {
     }
   }
 
-  Crud_test_wrapper::TearDown();
+  Shell_core_test_wrapper::TearDown();
 
   if (_options->trace_protocol) {
     // Restore old cout.
@@ -421,7 +423,7 @@ void Shell_script_tester::TearDown() {
 }
 
 void Shell_script_tester::reset_shell() {
-  Crud_test_wrapper::reset_shell();
+  Shell_core_test_wrapper::reset_shell();
   g_tdb->on_reset_shell(_interactive_shell);
 }
 
@@ -569,6 +571,92 @@ bool Shell_script_tester::validate_line_by_line(const std::string &context,
       srcline, valline);
 }
 
+void Shell_script_tester::queue_validation_update(const Validation &validation,
+                                                  const std::string &expected,
+                                                  const std::string &actual) {
+  if (!g_merge_validation_file ||
+      validation.def.validation != ValidationType::Multiline) {
+    return;
+  }
+
+  auto expected_lines = shcore::split_string(expected, "\n");
+  auto actual_lines = shcore::split_string(actual, "\n");
+
+  while (!expected_lines.empty() && expected_lines.front().empty()) {
+    expected_lines.erase(expected_lines.begin());
+  }
+
+  std::vector<std::vector<size_t>> lcs(
+      expected_lines.size() + 1, std::vector<size_t>(actual_lines.size() + 1));
+  for (size_t i = expected_lines.size(); i-- > 0;) {
+    for (size_t j = actual_lines.size(); j-- > 0;) {
+      const auto expected_line = resolve_string(expected_lines[i]);
+      if (multi_value_compare(expected_line,
+                              shcore::str_rstrip_view(actual_lines[j]))) {
+        lcs[i][j] = lcs[i + 1][j + 1] + 1;
+      } else {
+        lcs[i][j] = std::max(lcs[i + 1][j], lcs[i][j + 1]);
+      }
+    }
+  }
+
+  std::vector<size_t> matched_actual_lines;
+  for (size_t i = 0, j = 0;
+       i < expected_lines.size() && j < actual_lines.size();) {
+    const auto expected_line = resolve_string(expected_lines[i]);
+    if (multi_value_compare(expected_line,
+                            shcore::str_rstrip_view(actual_lines[j]))) {
+      matched_actual_lines.emplace_back(j);
+      ++i;
+      ++j;
+    } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+      ++i;
+    } else {
+      ++j;
+    }
+  }
+
+  size_t first = 0;
+  size_t last = actual_lines.size();
+  if (!matched_actual_lines.empty()) {
+    first = matched_actual_lines.front();
+    last = matched_actual_lines.back() + 1;
+  }
+
+  m_validation_updates[validation.def.linenum] =
+      shcore::str_join(std::vector<std::string>(actual_lines.begin() + first,
+                                                actual_lines.begin() + last),
+                       "\n");
+}
+
+void Shell_script_tester::apply_validation_updates(const std::string &path) {
+  if (m_validation_updates.empty()) return;
+
+  std::ifstream input(path);
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(input, line);) lines.emplace_back(line);
+
+  std::ostringstream updated;
+  for (size_t index = 0; index < lines.size();) {
+    updated << lines[index] << '\n';
+    const auto update = m_validation_updates.find(index + 1);
+    if (update == m_validation_updates.end()) {
+      ++index;
+      continue;
+    }
+
+    if (!update->second.empty()) updated << update->second << '\n';
+    ++index;
+    while (index < lines.size() &&
+           !shcore::str_beginswith(lines[index], get_chunk_token())) {
+      ++index;
+    }
+  }
+
+  std::ofstream output(path, std::ofstream::out | std::ofstream::trunc);
+  output << updated.str();
+}
+
 bool Shell_script_tester::validate(const std::string &context,
                                    const std::string &chunk_id, bool optional) {
   std::string original_std_out = output_handler.std_out;
@@ -638,6 +726,7 @@ bool Shell_script_tester::validate(const std::string &context,
 
   std::string full_statement;
   bool first_validation{true};
+  bool validation_succeeded{true};
   // The validations will be performed ONLY if the context is enabled
   for (const Validation &val : validations) {
     // Validation goes against validation code
@@ -725,12 +814,15 @@ bool Shell_script_tester::validate(const std::string &context,
           }
         } else {
           SCOPED_TRACE(_chunks[chunk_id].source);
-          if (!validate_line_by_line(
-                  context, chunk_id, "STDOUT", out,
-                  val.def.stream == "PROTOCOL" ? _cout.str() : original_std_out,
-                  _chunks[chunk_id].code[0].first, val.def.linenum)) {
+          const auto actual =
+              val.def.stream == "PROTOCOL" ? _cout.str() : original_std_out;
+          if (!validate_line_by_line(context, chunk_id, "STDOUT", out, actual,
+                                     _chunks[chunk_id].code[0].first,
+                                     val.def.linenum)) {
+            queue_validation_update(val, out, actual);
             output_handler.wipe_all();
-            return false;
+            validation_succeeded = false;
+            if (!g_merge_validation_file) return false;
           }
         }
       }
@@ -796,8 +888,10 @@ bool Shell_script_tester::validate(const std::string &context,
           if (!validate_line_by_line(
                   context, chunk_id, "STDERR", error, original_std_err,
                   _chunks[chunk_id].code[0].first, val.def.linenum)) {
+            queue_validation_update(val, error, original_std_err);
             output_handler.wipe_all();
-            return false;
+            validation_succeeded = false;
+            if (!g_merge_validation_file) return false;
           }
         }
       }
@@ -817,7 +911,7 @@ bool Shell_script_tester::validate(const std::string &context,
   _cout.str("");
   _cout.clear();
 
-  return true;
+  return validation_succeeded;
 }
 
 void Shell_script_tester::validate_interactive(const std::string &script) {
@@ -1148,6 +1242,7 @@ std::optional<Chunk_definition> Shell_script_tester::load_chunk_definition(
 
 void Shell_script_tester::load_validations(const std::string &path) {
   m_chunk_validations.clear();
+  m_validation_updates.clear();
 
   std::ifstream file(path.c_str());
   if (file.fail()) {
@@ -1551,6 +1646,9 @@ void Shell_script_tester::execute_script(const std::string &path,
 
       if (g_generate_validation_file) {
         ofile.close();
+      } else if (g_merge_validation_file) {
+        apply_validation_updates(_new_format ? VAL_SCRIPT(path)
+                                             : VALIDATION_SCRIPT(path));
       }
     } else {  // !in_chunks
       _options->interactive = false;
@@ -1696,7 +1794,7 @@ void Shell_script_tester::set_defaults() {
   _cout.str("");
   _cout.clear();
 
-  Crud_test_wrapper::set_defaults();
+  Shell_core_test_wrapper::set_defaults();
 
   std::string test_mode;
   switch (g_test_recording_mode) {
@@ -1793,14 +1891,13 @@ void Shell_script_tester::set_defaults() {
 #endif
 
 #ifdef NDEBUG
-  // TODO(.) - remove __dbug_off and replace all uses with __dbug
-  def_var("__dbug_off", "1");
-  // dbug tests should only run in direct mode, so that traces aren't affected
-  // by different code branches being taken
-  def_var("__dbug", !_replaying && !_recording ? "1==1" : "0==1");
-#else
-  def_var("__dbug_off", "0");
   def_var("__dbug", "0==1");
+  def_var("__dbug_direct", "0==1");
+#else
+  def_var("__dbug", "1==1");
+  // dbug tests which should only run in direct mode (or _norecord tests), so
+  // that traces aren't affected by different code branches being taken
+  def_var("__dbug_direct", !_replaying && !_recording ? "1==1" : "0==1");
 #endif
   // Variables for OCI Tests
   def_string_var_from_env("OCI_CONFIG_HOME");
@@ -2088,7 +2185,7 @@ void Shell_script_tester::execute(int location, const std::string &code) {
   // save location in test script that is being currently executed
   _current_entry_point = context_identifier();
   try {
-    Crud_test_wrapper::execute(location, code);
+    Shell_core_test_wrapper::execute(location, code);
     _current_entry_point.clear();
   } catch (...) {
     _current_entry_point.clear();
@@ -2100,7 +2197,7 @@ void Shell_script_tester::execute(const std::string &code) {
   // save location in test script that is being currently executed
   _current_entry_point = context_identifier();
   try {
-    Crud_test_wrapper::execute(code);
+    Shell_core_test_wrapper::execute(code);
     _current_entry_point.clear();
   } catch (...) {
     _current_entry_point.clear();

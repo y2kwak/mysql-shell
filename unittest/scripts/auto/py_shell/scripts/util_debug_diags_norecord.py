@@ -3,6 +3,7 @@ import yaml
 import os
 import re
 import shutil
+from debug.collect_diagnostics import extract_referenced_tables
 
 #@<> INCLUDE diags_common.inc
 
@@ -21,6 +22,14 @@ session1.run_sql("grant select, process, replication client, replication slave o
 session1.run_sql("grant execute, select, create temporary tables on sys.* to minimal@'%'")
 
 session1.run_sql("create schema test")
+
+#@<> BUG#37018247 - diagnostics uses session sql_mode when parsing query references
+session1.run_sql("set session sql_mode='ANSI_QUOTES'")
+EXPECT_EQ(
+    [["test", "quoted table"]],
+    extract_referenced_tables(session1, 'select * from test."quoted table"'),
+)
+EXPECT_EQ("ANSI_QUOTES", session1.run_sql("select @@session.sql_mode").fetch_one()[0])
 
 # TODO replace localhost connections with 127.0.0.1 except where system stuff is wanted
 
@@ -199,6 +208,10 @@ shell.connect(__sandbox_uri1)
 outpath = run_collect(__sandbox_uri1, None)
 # allMembers is true but it's a standalone instance, so it's a no-op
 CHECK_DIAGPACK(outpath, [(0, session1)], is_cluster=False, allMembers=1, innodbMutex=False, localTarget=True)
+# Verify that the diagnostics report contains the exact server build version, including the update number when available.
+server_version = get_server_version_with_update(session1)
+version_comment = session1.run_sql("SELECT @@version_comment").fetch_one()[0]
+EXPECT_FILE_CONTENTS(outpath, "0.instance", re.escape(f"Version: {version_comment} {server_version}\n".encode("utf-8")))
 
 #@<> output is a directory, default filename with timestamp - all
 # TSFR_1_3_4

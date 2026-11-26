@@ -125,6 +125,15 @@ bool Base_cluster_impl::check_valid() const {
   return true;
 }
 
+void Base_cluster_impl::set_current_instance_pool_context() const {
+  auto ipool = current_ipool();
+
+  // Keep metadata and default credentials bound to the same AdminAPI object
+  // when switching between Cluster and ClusterSet contexts
+  ipool->set_metadata(get_metadata_storage());
+  ipool->set_default_auth_options(default_admin_credentials());
+}
+
 void Base_cluster_impl::check_preconditions(const Command_conditions &conds) {
   log_debug("Checking '%s' preconditions.", conds.name.c_str());
 
@@ -136,7 +145,7 @@ void Base_cluster_impl::check_preconditions(const Command_conditions &conds) {
 
   bool primary_available = false;
   try {
-    current_ipool()->set_metadata(get_metadata_storage());
+    set_current_instance_pool_context();
 
     primary_available =
         (acquire_primary(conds.primary_required, true) != nullptr);
@@ -636,8 +645,8 @@ void Base_cluster_impl::check_replication_version_compatibility(
           "understand the limitations and potential issues, use the "
           "'dba.versionCompatibilityChecks' option to bypass this check.",
           potential_str, source_descr.c_str(),
-          source_version.get_full().c_str(), replica_descr.c_str(),
-          replica_version.get_full().c_str());
+          source_version.get_full_with_update().c_str(), replica_descr.c_str(),
+          replica_version.get_full_with_update().c_str());
       format_message(Message_type::ERROR, error_message);
       break;
     }
@@ -649,9 +658,9 @@ void Base_cluster_impl::check_replication_version_compatibility(
           "where new functionality from version %s is not yet utilized. It "
           "is not suitable for regular continuous production deployment.",
           potential_str, source_descr.c_str(),
-          source_version.get_full().c_str(), replica_descr.c_str(),
-          replica_version.get_full().c_str(),
-          source_version.get_full().c_str());
+          source_version.get_full_with_update().c_str(), replica_descr.c_str(),
+          replica_version.get_full_with_update().c_str(),
+          source_version.get_base().c_str());
       format_message(Message_type::WARNING, warning_message);
       break;
     }
@@ -660,8 +669,8 @@ void Base_cluster_impl::check_replication_version_compatibility(
           "The %sreplication source's ('%s') version (%s) is compatible "
           "with the replica instance's ('%s') version (%s).",
           potential_str, source_descr.c_str(),
-          source_version.get_full().c_str(), replica_descr.c_str(),
-          replica_version.get_full().c_str());
+          source_version.get_full_with_update().c_str(), replica_descr.c_str(),
+          replica_version.get_full_with_update().c_str());
       format_message(Message_type::INFO, info_message);
       break;
     }
@@ -748,8 +757,8 @@ void Base_cluster_impl::check_compatible_clone_donor(
               "Instance '%s' cannot be a donor because its "
               "version (%s) isn't compatible with the recipient's (%s).",
               donor.get_canonical_address().c_str(),
-              donor_version.get_full().c_str(),
-              recipient_version.get_full().c_str()),
+              donor_version.get_full_with_update().c_str(),
+              recipient_version.get_full_with_update().c_str()),
           SHERR_DBA_CLONE_DIFF_VERSION);
     }
   }
@@ -1739,9 +1748,9 @@ void Base_cluster_impl::store_routing_guideline(
     console->print_info();
     console->print_note(shcore::str_format(
         "Routing guideline '%s' won't be made active by default. To activate "
-        "this guideline, please use .<<<setRoutingOption()>>> with the option "
-        "'guideline'.",
-        guideline->get_name().c_str()));
+        "this guideline, please use %s.<<<setRoutingOption()>>> with the "
+        "option 'guideline'.",
+        guideline->get_name().c_str(), api_class(get_type()).c_str()));
   } else if (!active_rg.empty()) {
     // Print a message indicating which Guideline is the active one, if any
     console->print_info();

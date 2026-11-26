@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, 2025, Oracle and/or its affiliates.
+ * Copyright (c) 2024, 2026, Oracle and/or its affiliates.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2.0,
@@ -251,6 +251,44 @@ void test_check_availability(
 
 }  // namespace
 
+TEST(Upgrade_check_registry, removed_legacy_hashing_functions_source_versions) {
+  struct Scenario {
+    Version source;
+    bool functional_indexes;
+    bool check_constraints;
+  };
+
+  const Scenario scenarios[] = {
+      {Version(5, 7, 44), false, false}, {Version(8, 0, 12), false, false},
+      {Version(8, 0, 13), true, false},  {Version(8, 0, 15), true, false},
+      {Version(8, 0, 16), true, true},   {Version(8, 4, 0), true, true},
+  };
+
+  for (const auto &scenario : scenarios) {
+    SCOPED_TRACE(scenario.source.get_base());
+    auto config = create_config(scenario.source, Version(9, 6, 0));
+    config.set_targets(Target_flags::all());
+    const auto checklist = Upgrade_check_registry::create_checklist(config);
+    const auto it = std::ranges::find_if(checklist, [](const auto &check) {
+      return check->get_name() == ids::k_removed_legacy_hashing_functions_check;
+    });
+    ASSERT_NE(checklist.end(), it);
+    const auto check = dynamic_cast<const Sql_upgrade_check *>(it->get());
+    ASSERT_NE(nullptr, check);
+
+    const auto has_query_for = [&](Upgrade_issue::Object_type type) {
+      return std::ranges::any_of(
+          check->get_queries(),
+          [type](const auto &query) { return query.second == type; });
+    };
+
+    EXPECT_EQ(scenario.functional_indexes,
+              has_query_for(Upgrade_issue::Object_type::INDEX));
+    EXPECT_EQ(scenario.check_constraints,
+              has_query_for(Upgrade_issue::Object_type::TABLE));
+  }
+}
+
 TEST(Upgrade_check_registry, create_checklist) {
   std::map<Version, std::set<std::string_view>> single_version_checks = {
       {Version(8, 0, 0),
@@ -274,7 +312,8 @@ TEST(Upgrade_check_registry, create_checklist) {
       {Version(8, 0, 29), {ids::k_deprecated_temporal_delimiter_check}},
       {Version(8, 0, 31), {ids::k_dollar_sign_name_check}},
       {Version(8, 4, 0),
-       {ids::k_column_definition, ids::k_partitions_with_prefix_keys}}};
+       {ids::k_column_definition, ids::k_partitions_with_prefix_keys}},
+      {Version(9, 6, 0), {ids::k_removed_legacy_hashing_functions_check}}};
 
   auto v5_7_0 = Version(5, 7, 0);
   for (const auto &version_check : single_version_checks) {
@@ -380,14 +419,37 @@ TEST(Upgrade_check_registry, create_checklist) {
                           {{v5_7_0, Version(8, 0, 11)},
                            {Version(8, 0, 11), Version(8, 0, 14)},
                            {Version(8, 0, 14), Version(8, 0, 17)},
-                           {Version(8, 0, 17), Version(8, 0, 31)}});
+                           {Version(8, 0, 17), Version(8, 0, 31)},
+                           {Version(8, 1, 0), Version(8, 2, 0)},
+                           {Version(8, 2, 0), Version(8, 3, 0)},
+                           {Version(8, 3, 0), Version(8, 4, 0)},
+                           {Version(8, 4, 11), Version(9, 0, 0)},
+                           {Version(9, 0, 0), Version(9, 2, 0)},
+                           {Version(9, 2, 0), Version(9, 4, 0)},
+                           {Version(9, 5, 0), Version(9, 6, 0)},
+                           {Version(9, 4, 0), vShell},
+                           {Version(8, 0, 31), vShell}});
+
+  // Crossing a reservation threshold selects the check even when the creator
+  // finds no newly reserved keywords for the source and target versions.
+  test_check_availability(ids::k_reserved_keywords_check, true,
+                          {{Version(8, 4, 1), Version(9, 1, 0)},
+                           {Version(9, 5, 0), Version(9, 7, 0)}});
 
   test_check_availability(ids::k_reserved_keywords_check, false,
                           {{v5_7_0, Version(8, 0, 10)},
                            {Version(8, 0, 11), Version(8, 0, 13)},
                            {Version(8, 0, 14), Version(8, 0, 16)},
                            {Version(8, 0, 17), Version(8, 0, 30)},
-                           {Version(8, 0, 31), vShell}});
+                           {Version(8, 0, 31), Version(8, 1, 0)},
+                           {Version(8, 2, 0), Version(8, 2, 1)},
+                           {Version(8, 3, 0), Version(8, 3, 1)},
+                           {Version(8, 4, 0), Version(8, 4, 11)},
+                           {Version(9, 0, 0), Version(9, 1, 0)},
+                           {Version(9, 2, 0), Version(9, 3, 0)},
+                           {Version(9, 4, 0), Version(9, 5, 0)},
+                           {Version(9, 7, 1), Version(9, 7, 2)},
+                           {Version(9, 6, 0), vShell}});
 
   // syntax_check:
   // available: always between series versions
@@ -410,61 +472,35 @@ TEST(Upgrade_check_registry, create_checklist) {
             std::make_pair(Version(8, 0, patch), Version(8, 4, patch2)));
       }
     }
-    for (auto major = 9; major <= mysqlshdk::utils::k_shell_version.get_major();
-         major++) {
-      // series innovation
-      for (auto minor =
-               mysqlshdk::utils::get_first_innovation_version(Version(major, 0))
-                   .get_minor();
-           minor < mysqlshdk::utils::get_first_lts_version(Version(major, 0))
-                       .get_minor();
-           minor++) {
-        // between bugfix and innovation
-        for (auto patch = 0; patch <= k_latest_versions["8.0"].get_patch();
-             patch++) {
-          version_checks.emplace_back(
-              std::make_pair(Version(8, 0, patch), Version(major, minor)));
-        }
-        // between lts and innovation
-        for (auto patch = 0; patch <= k_latest_versions["8.4"].get_patch();
-             patch++) {
-          version_checks.emplace_back(
-              std::make_pair(Version(8, 4, patch), Version(major, minor)));
-        }
-        // between innovation and same series lts
-        for (auto lts_minor =
-                 mysqlshdk::utils::get_first_lts_version(Version(major, 0))
-                     .get_minor();
-             lts_minor < 10; lts_minor++) {
-          version_checks.emplace_back(
-              std::make_pair(Version(major, minor), Version(major, lts_minor)));
-        }
+    const std::vector<Version> innovation_targets = {
+        Version(9, 0, 0), Version(9, 6, 0), Version(26, 7, 0)};
+
+    for (const auto &target : innovation_targets) {
+      // between bugfix and innovation
+      for (auto patch = 0; patch <= k_latest_versions["8.0"].get_patch();
+           patch++) {
+        version_checks.emplace_back(
+            std::make_pair(Version(8, 0, patch), target));
       }
-      // series lts
-      for (auto minor =
-               mysqlshdk::utils::get_first_lts_version(Version(major, 0))
-                   .get_minor();
-           minor < 10; minor++) {
-        // between lts and next series innovation
-        for (auto inno_minor = mysqlshdk::utils::get_first_innovation_version(
-                                   Version(major + 1, 0))
-                                   .get_minor();
-             inno_minor <
-             mysqlshdk::utils::get_first_lts_version(Version(major + 1, 0))
-                 .get_minor();
-             inno_minor++) {
-          version_checks.emplace_back(std::make_pair(
-              Version(major, minor), Version(major + 1, inno_minor)));
-        }
-        // between lts and next series lts
-        for (auto lts_minor =
-                 mysqlshdk::utils::get_first_lts_version(Version(major + 1, 0))
-                     .get_minor();
-             lts_minor < 10; lts_minor++) {
-          version_checks.emplace_back(std::make_pair(
-              Version(major, minor), Version(major + 1, lts_minor)));
-        }
+      // between lts and innovation
+      for (auto patch = 0; patch <= k_latest_versions["8.4"].get_patch();
+           patch++) {
+        version_checks.emplace_back(
+            std::make_pair(Version(8, 4, patch), target));
       }
+    }
+
+    // between innovation and same series lts
+    for (auto minor = 0; minor < 7; minor++) {
+      version_checks.emplace_back(
+          std::make_pair(Version(9, minor, 0), Version(9, 7, 0)));
+    }
+
+    // between lts and next innovation series
+    for (auto patch = 0; patch <= k_latest_versions["9.7"].get_patch();
+         patch++) {
+      version_checks.emplace_back(
+          std::make_pair(Version(9, 7, patch), Version(26, 7, 0)));
     }
     test_check_availability(ids::k_syntax_check, true, version_checks);
   }
@@ -489,20 +525,17 @@ TEST(Upgrade_check_registry, create_checklist) {
       }
     }
     // other
-    for (auto major = 9; major <= mysqlshdk::utils::k_shell_version.get_major();
-         major++) {
-      for (auto minor = 0; minor < 10; minor++) {
-        auto it = k_latest_versions.find(Version(major, minor).get_short());
-        if (it == k_latest_versions.end()) {
-          continue;
-        }
-        auto latest = it->second;
-        for (auto patch = 0; patch <= latest.get_patch(); patch++) {
-          for (auto patch2 = patch + 1; patch2 <= latest.get_patch();
-               patch2++) {
-            version_checks.emplace_back(std::make_pair(
-                Version(major, minor, patch), Version(major, minor, patch2)));
-          }
+    for (const auto &key : {"9.7", "26.7"}) {
+      auto it = k_latest_versions.find(key);
+      if (it == k_latest_versions.end()) {
+        continue;
+      }
+      const auto latest = it->second;
+      for (auto patch = 0; patch <= latest.get_patch(); patch++) {
+        for (auto patch2 = patch + 1; patch2 <= latest.get_patch(); patch2++) {
+          version_checks.emplace_back(std::make_pair(
+              Version(latest.get_major(), latest.get_minor(), patch),
+              Version(latest.get_major(), latest.get_minor(), patch2)));
         }
       }
     }
@@ -582,7 +615,8 @@ TEST(Upgrade_check_registry, create_checklist) {
         add_checks(source_version, Version(8, 4, target_patch));
       }
       for (auto target_minor = 0;
-           target_minor < k_latest_versions["9"].get_minor(); target_minor++) {
+           target_minor < k_latest_versions["9.7"].get_minor();
+           target_minor++) {
         add_checks(source_version, Version(9, target_minor));
       }
     };
@@ -595,7 +629,8 @@ TEST(Upgrade_check_registry, create_checklist) {
          patch++) {
       add_target_checks(Version(8, 4, patch));
     }
-    for (auto minor = 0; minor <= k_latest_versions["9"].get_minor(); minor++) {
+    for (auto minor = 0; minor <= k_latest_versions["9.7"].get_minor();
+         minor++) {
       add_target_checks(Version(9, minor));
     }
 

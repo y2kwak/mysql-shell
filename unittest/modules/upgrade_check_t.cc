@@ -27,6 +27,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <utility>
 
 #include "modules/util/mod_util.h"
 #include "modules/util/upgrade_check.h"
@@ -39,9 +40,11 @@
 #include "modules/util/upgrade_checker/upgrade_check_registry.h"
 #include "mysqlshdk/libs/db/mysql/session.h"
 #include "mysqlshdk/libs/db/session_pool.h"
+#include "mysqlshdk/libs/db/utils/utils.h"
 #include "mysqlshdk/libs/utils/utils_general.h"
 #include "mysqlshdk/libs/utils/utils_path.h"
 #include "mysqlshdk/libs/utils/utils_string.h"
+#include "mysqlshdk/libs/utils/version.h"
 #include "mysqlshdk/libs/yparser/parser.h"
 #include "unittest/modules/util/upgrade_checker/test_utils.h"
 #include "unittest/test_utils.h"
@@ -593,6 +596,20 @@ class MySQL_upgrade_check_test : public Shell_core_test_wrapper {
   Shell_test_json_validator m_json_output;
 };
 
+class Upgrade_check_config_test : public Shell_core_test_wrapper {};
+
+TEST(Server_version_with_update, supported_versions) {
+  EXPECT_FALSE(mysqlshdk::db::supports_version_with_update(Version(8, 0, 44)));
+  EXPECT_FALSE(mysqlshdk::db::supports_version_with_update(Version(8, 4, 12)));
+  EXPECT_TRUE(mysqlshdk::db::supports_version_with_update(Version(8, 4, 13)));
+  EXPECT_FALSE(mysqlshdk::db::supports_version_with_update(Version(9, 6, 99)));
+  EXPECT_FALSE(mysqlshdk::db::supports_version_with_update(Version(9, 7, 3)));
+  EXPECT_TRUE(mysqlshdk::db::supports_version_with_update(Version(9, 7, 4)));
+  EXPECT_FALSE(mysqlshdk::db::supports_version_with_update(Version(26, 9, 99)));
+  EXPECT_TRUE(mysqlshdk::db::supports_version_with_update(Version(26, 10, 0)));
+  EXPECT_TRUE(mysqlshdk::db::supports_version_with_update(Version(27, 0, 0)));
+}
+
 TEST(Upgrade_check_cache, cache_tables) {
   {
     // Verifies the original queries are created by default
@@ -735,31 +752,17 @@ TEST(Upgrade_check_cache, get_schema_filter) {
 }
 
 TEST(Upgrade_check_options, set_target_version) {
-  using mysqlshdk::utils::corresponding_versions;
   using mysqlshdk::utils::k_shell_version;
+  using mysqlshdk::utils::version::corresponding_versions;
 
   Upgrade_check_options options;
 
-  options.set_target_version(std::to_string(k_shell_version.get_major()));
-  EXPECT_EQ(k_shell_version, options.target_version);
-
   for (const auto &expected : corresponding_versions(k_shell_version)) {
-    if (expected > Version(8, 1, 0)) {
-      const auto target = std::to_string(expected.get_major());
-      options.set_target_version(target);
-      EXPECT_EQ(expected, options.target_version);
+    const auto target = expected.get_short();
+    options.set_target_version(target);
+    EXPECT_EQ(expected, options.target_version);
 
-      std::cout << target << " -> " << expected.get_base() << std::endl;
-    }
-
-    if (expected < Version(9, 0, 0)) {
-      const auto target = std::to_string(expected.get_major()) + "." +
-                          std::to_string(expected.get_minor());
-      options.set_target_version(target);
-      EXPECT_EQ(expected, options.target_version);
-
-      std::cout << target << " -> " << expected.get_base() << std::endl;
-    }
+    std::cout << target << " -> " << expected.get_base() << std::endl;
   }
 
   options.set_target_version("8.1");
@@ -771,8 +774,73 @@ TEST(Upgrade_check_options, set_target_version) {
   options.set_target_version("8.3");
   EXPECT_EQ(Version(8, 3, 0), options.target_version);
 
+  options.set_target_version("8.0");
+  EXPECT_EQ(Version(8, 0, 46), options.target_version);
+
   options.set_target_version("8.0.34");
   EXPECT_EQ(Version(8, 0, 34), options.target_version);
+
+  options.set_target_version("26.7.0");
+  EXPECT_EQ(Version(26, 7, 0), options.target_version);
+
+  options.set_target_version("26.7.1");
+  EXPECT_EQ(Version(26, 7, 1), options.target_version);
+
+  EXPECT_THROW(options.set_target_version("8"), std::invalid_argument);
+  EXPECT_THROW(options.set_target_version("9"), std::invalid_argument);
+  EXPECT_THROW(options.set_target_version("26"), std::invalid_argument);
+  EXPECT_THROW(options.set_target_version("26.07"), std::invalid_argument);
+  EXPECT_THROW(options.set_target_version("26.07.0"), std::invalid_argument);
+  EXPECT_THROW(options.set_target_version("26.7.01"), std::invalid_argument);
+}
+
+TEST(Upgrade_check_options, generated_target_version_aliases_match_current) {
+  const auto generated =
+      generate_latest_versions_mapping(mysqlshdk::utils::k_shell_version);
+
+  ASSERT_EQ(k_latest_versions.size(), generated.size());
+  for (const auto &[key, version] : k_latest_versions) {
+    SCOPED_TRACE(key);
+    EXPECT_EQ(version, generated.at(key));
+  }
+
+  EXPECT_EQ(mysqlshdk::utils::k_shell_version,
+            generated.at(mysqlshdk::utils::k_shell_version.get_short()));
+  EXPECT_EQ(Version(8, 0, 46), generated.at("8.0"));
+  EXPECT_TRUE(generated.contains("8.4"));
+  EXPECT_TRUE(generated.contains("9.7"));
+  EXPECT_FALSE(generated.contains("8"));
+  EXPECT_FALSE(generated.contains("9"));
+  EXPECT_FALSE(generated.contains("26"));
+}
+
+TEST(Upgrade_check_options, generated_target_version_aliases_ignore_update) {
+  // WL17369-NF2-02: Update-only changes preserve upgrade target selection.
+  const auto base = mysqlshdk::utils::k_shell_version.get_base();
+  const auto expected = generate_latest_versions_mapping(Version(base));
+
+  for (const auto update : {0, 2, 12, 34}) {
+    SCOPED_TRACE(update);
+    const auto actual = generate_latest_versions_mapping(
+        Version(base + "." + std::to_string(update)));
+    ASSERT_EQ(expected.size(), actual.size());
+
+    for (const auto &[alias, version] : expected) {
+      SCOPED_TRACE(alias);
+      ASSERT_TRUE(actual.contains(alias));
+      EXPECT_EQ(version.get_base(), actual.at(alias).get_base());
+    }
+  }
+}
+
+TEST(Upgrade_check_options,
+     generated_future_target_version_aliases_use_lts_anchor) {
+  const auto generated = generate_latest_versions_mapping(Version(26, 10, 0));
+
+  EXPECT_EQ(Version(8, 0, 46), generated.at("8.0"));
+  EXPECT_EQ(Version(8, 4, 13), generated.at("8.4"));
+  EXPECT_EQ(Version(9, 7, 4), generated.at("9.7"));
+  EXPECT_EQ(Version(26, 10, 0), generated.at("26.10"));
 }
 
 TEST_F(MySQL_upgrade_check_test, upgrade_info_validation) {
@@ -783,6 +851,31 @@ TEST_F(MySQL_upgrade_check_test, upgrade_info_validation) {
         std::invalid_argument,
         "Detected MySQL server version is 5.6.0, but this tool "
         "requires server to be at least at version 5.7");
+
+    const auto unsupported_source_error = [](const Version &version) {
+      return shcore::str_format(
+          "Detected MySQL server version is %s, but this tool supports "
+          "checking upgrades from MySQL Server versions 5.7 <= version < 8.0 "
+          "or %s",
+          version.get_base().c_str(),
+          mysqlshdk::utils::version::supported_servers().c_str());
+    };
+
+    EXPECT_THROW_LIKE(
+        upgrade_info(Version("10.0.0"), Version("26.7.0")).validate(),
+        std::invalid_argument,
+        unsupported_source_error(Version("10.0.0")).c_str());
+
+    EXPECT_THROW_LIKE(
+        upgrade_info(Version("26.6.0"), Version("26.7.0")).validate(),
+        std::invalid_argument,
+        unsupported_source_error(Version("26.6.0")).c_str());
+
+    auto exact_version =
+        upgrade_info(Version("10.0.0.12-commercial"), Version("26.7.0"));
+    EXPECT_THROW_LIKE(
+        exact_version.validate(), std::invalid_argument,
+        "Detected MySQL server version is 10.0.0.12, but this tool supports");
   }
 
   // Second Check - Pointless to use shell on server of the same version or
@@ -804,13 +897,13 @@ TEST_F(MySQL_upgrade_check_test, upgrade_info_validation) {
   }
 
   {
-    // Third check, only 8.* upgrades and within the last shell version series
+    // Third check, only supported target versions up to the current Shell
+    // release.
 
-    auto error = shcore::str_format(
+    const auto error = shcore::str_format(
         "This tool supports checking upgrade to MySQL servers of the following "
-        "versions: 8.0 to %d.%d.*",
-        mysqlshdk::utils::k_shell_version.get_major(),
-        mysqlshdk::utils::k_shell_version.get_minor());
+        "versions: %s",
+        mysqlshdk::utils::version::supported_servers().c_str());
 
     EXPECT_THROW_LIKE(upgrade_info(Version("5.7"), Version("5.7")).validate(),
                       std::invalid_argument, error.c_str());
@@ -823,6 +916,14 @@ TEST_F(MySQL_upgrade_check_test, upgrade_info_validation) {
             .validate(),
         std::invalid_argument, error.c_str());
 
+    EXPECT_THROW_LIKE(
+        upgrade_info(Version("5.7.19"), Version("10.0.0")).validate(),
+        std::invalid_argument, error.c_str());
+
+    EXPECT_THROW_LIKE(
+        upgrade_info(Version("5.7.19"), Version("26.6.0")).validate(),
+        std::invalid_argument, error.c_str());
+
     // OK to migrate to versions about the shell as long as it is in the same
     // series
     EXPECT_NO_THROW(
@@ -830,6 +931,9 @@ TEST_F(MySQL_upgrade_check_test, upgrade_info_validation) {
 
     EXPECT_NO_THROW(
         upgrade_info(Version(8, 3, 0), Version(8, 3, 9)).validate());
+
+    EXPECT_NO_THROW(
+        upgrade_info(Version(9, 7, 1), Version(26, 7, 99)).validate());
   }
 
   {
@@ -838,6 +942,54 @@ TEST_F(MySQL_upgrade_check_test, upgrade_info_validation) {
         upgrade_info(Version("8.0.12"), Version("8.0.12")).validate(),
         std::invalid_argument, "Target version must be greater");
   }
+}
+
+TEST_F(Upgrade_check_config_test, uses_server_version_with_update) {
+  auto session = std::make_shared<testing::Mock_session>();
+  EXPECT_CALL(*session, get_server_version())
+      .WillOnce(testing::Return(Version("26.10.0")));
+  session
+      ->expect_query(
+          "select @@version_with_update, @@version_comment, "
+          "UPPER(@@version_compile_os), @@version_compile_machine;")
+      .then({"version_with_update", "@@version_comment", "@@version_compile_os",
+             "@@version_compile_machine"})
+      .add_row({"26.10.0.12-commercial", "MySQL Enterprise Server", "LINUX",
+                "x86_64"});
+
+  Upgrade_check_config config{Upgrade_check_options{}};
+  config.set_session(session);
+
+  const auto &info = config.upgrade_info();
+  EXPECT_EQ(Version("26.10.0.12-commercial"), info.server_version);
+  EXPECT_TRUE(info.server_version.has_update());
+  EXPECT_EQ(12, info.server_version.get_update());
+  EXPECT_EQ("26.10.0.12", info.server_version.get_base_with_update());
+  EXPECT_EQ("26.10.0.12-commercial - MySQL Enterprise Server",
+            info.server_version_long);
+}
+
+TEST_F(Upgrade_check_config_test, falls_back_to_server_version) {
+  auto session = std::make_shared<testing::Mock_session>();
+  EXPECT_CALL(*session, get_server_version())
+      .WillOnce(testing::Return(Version("8.0.44")));
+  session
+      ->expect_query(
+          "select @@version, @@version_comment, "
+          "UPPER(@@version_compile_os), @@version_compile_machine;")
+      .then({"version", "@@version_comment", "@@version_compile_os",
+             "@@version_compile_machine"})
+      .add_row(
+          {"8.0.44-commercial", "MySQL Enterprise Server", "LINUX", "x86_64"});
+
+  Upgrade_check_config config{Upgrade_check_options{}};
+  config.set_session(session);
+
+  const auto &info = config.upgrade_info();
+  EXPECT_EQ(Version("8.0.44-commercial"), info.server_version);
+  EXPECT_FALSE(info.server_version.has_update());
+  EXPECT_EQ("8.0.44-commercial - MySQL Enterprise Server",
+            info.server_version_long);
 }
 
 TEST_F(MySQL_upgrade_check_test, checklist_generation) {
@@ -2163,6 +2315,525 @@ TEST_F(MySQL_upgrade_check_test, removed_functions) {
                        " 'dbObjectType':'Event'}");
 }
 
+TEST_F(MySQL_upgrade_check_test, removed_legacy_hashing_functions) {
+  SKIP_IF_NOT_5_7_UP_TO(Version(9, 6, 0));
+
+  const std::string schema = "aaa_test_legacy_hashing";
+  PrepareTestDatabase(schema);
+  auto check = get_removed_legacy_hashing_functions_check(info);
+  std::vector<Upgrade_issue> expected;
+  const std::string advice =
+      " (consider using SHA2 or an alternative approach instead)";
+
+  auto expect = [&](const std::string &table, const std::string &column,
+                    Upgrade_issue::Object_type type, Upgrade_issue::Level level,
+                    const std::string &description) {
+    Upgrade_issue issue;
+    issue.schema = schema;
+    issue.table = table;
+    issue.column = column;
+    issue.object_type = type;
+    issue.level = level;
+    issue.description = description;
+    expected.push_back(std::move(issue));
+  };
+
+  for (const std::string function : {"MD5", "SHA1", "SHA"}) {
+    SCOPED_TRACE(function);
+    const auto suffix = shcore::str_lower(function);
+    const auto table = "t_" + suffix;
+    const auto routine_suffix = " uses removed function " + function + advice;
+    // The server normalizes SHA1() to SHA() when serializing expressions.
+    const auto normalized_function = function == "SHA1" ? "SHA" : function;
+    const auto expression_suffix =
+        " uses removed function " + normalized_function + advice;
+
+    ASSERT_NO_THROW(session->execute(
+        "CREATE TABLE " + table +
+        " (val VARCHAR(64), stored_hash VARCHAR(64) AS (" + function +
+        "(val)) STORED, virtual_hash VARCHAR(64) AS (" + function +
+        "(val)) VIRTUAL)"));
+    ASSERT_NO_THROW(session->execute("CREATE VIEW v_" + suffix + " AS SELECT " +
+                                     function + "(val) AS h FROM " + table));
+    ASSERT_NO_THROW(session->execute("CREATE PROCEDURE p_" + suffix +
+                                     "(val VARCHAR(64)) SELECT " + function +
+                                     "(val)"));
+    ASSERT_NO_THROW(session->execute(
+        "CREATE FUNCTION f_" + suffix +
+        "(val VARCHAR(64)) RETURNS VARCHAR(64) DETERMINISTIC NO SQL RETURN " +
+        function + "(val)"));
+    ASSERT_NO_THROW(session->execute(
+        "CREATE TRIGGER tr_" + suffix + " BEFORE INSERT ON " + table +
+        " FOR EACH ROW SET NEW.val = " + function + "(NEW.val)"));
+    ASSERT_NO_THROW(session->execute("CREATE EVENT e_" + suffix +
+                                     " ON SCHEDULE AT CURRENT_TIMESTAMP + "
+                                     "INTERVAL 1 DAY DISABLE DO SELECT " +
+                                     function + "('value')"));
+
+    expect(table, "stored_hash", Upgrade_issue::Object_type::COLUMN,
+           Upgrade_issue::ERROR, "Stored generated column" + expression_suffix);
+    expect(table, "virtual_hash", Upgrade_issue::Object_type::COLUMN,
+           Upgrade_issue::ERROR,
+           "Virtual generated column" + expression_suffix);
+    expect("v_" + suffix, "", Upgrade_issue::Object_type::VIEW,
+           Upgrade_issue::WARNING, "View" + expression_suffix);
+    expect("p_" + suffix, "", Upgrade_issue::Object_type::ROUTINE,
+           Upgrade_issue::WARNING, "Procedure" + routine_suffix);
+    expect("f_" + suffix, "", Upgrade_issue::Object_type::ROUTINE,
+           Upgrade_issue::WARNING, "Function" + routine_suffix);
+    expect(table, "tr_" + suffix, Upgrade_issue::Object_type::TRIGGER,
+           Upgrade_issue::WARNING, "Trigger" + routine_suffix);
+    expect("e_" + suffix, "", Upgrade_issue::Object_type::EVENT,
+           Upgrade_issue::WARNING, "Event" + routine_suffix);
+
+    if (_target_server_version >= Version(8, 0, 13)) {
+      ASSERT_NO_THROW(session->execute(
+          "ALTER TABLE " + table +
+          " ADD COLUMN default_hash VARCHAR(64) DEFAULT (" + function +
+          "('value')), ADD INDEX functional_hash ((" + function + "(val)))"));
+      expect(table, "default_hash", Upgrade_issue::Object_type::COLUMN,
+             Upgrade_issue::ERROR, "Column default" + expression_suffix);
+      expect(table, "functional_hash", Upgrade_issue::Object_type::INDEX,
+             Upgrade_issue::ERROR, "Functional index" + expression_suffix);
+    }
+
+    if (_target_server_version >= Version(8, 0, 16)) {
+      ASSERT_NO_THROW(session->execute("ALTER TABLE " + table +
+                                       " ADD CONSTRAINT check_" + suffix +
+                                       " CHECK (" + function + "(val) <> '')"));
+      expect(table, "check_" + suffix, Upgrade_issue::Object_type::TABLE,
+             Upgrade_issue::ERROR, "CHECK constraint" + expression_suffix);
+    }
+  }
+
+  ASSERT_NO_THROW(
+      session->execute("CREATE PROCEDURE p_multiple() "
+                       "SELECT SHA1('value'), MD5('value'), SHA('value')"));
+  expect("p_multiple", "", Upgrade_issue::Object_type::ROUTINE,
+         Upgrade_issue::WARNING,
+         "Procedure uses removed functions SHA1, MD5, SHA "
+         "(consider using SHA2 or an alternative approach instead)");
+
+  auto filters = default_filtering_options();
+  filters.schemas().include(schema);
+  Checker_cache filtered_cache(filters);
+  ASSERT_NO_THROW(
+      issues = check->run({session, info, session_pool, &filtered_cache}));
+  ASSERT_EQ(expected.size(), issues.size());
+
+  for (const auto &item : expected) {
+    SCOPED_TRACE(item.get_db_object());
+    const auto index = find_issue(issues, schema, item.table, item.column);
+    ASSERT_LT(index, issues.size());
+    const auto &actual = issues[index];
+    EXPECT_ISSUE(actual, schema, item.table, item.column, item.level);
+    EXPECT_EQ(item.object_type, actual.object_type);
+    EXPECT_EQ(check->get_name(), actual.check_name);
+    EXPECT_EQ(item.description, actual.description);
+    EXPECT_TRUE(actual.doclink.empty());
+    EXPECT_TRUE(actual.group.empty());
+  }
+
+  TEST_SCHEMA_FILTERING(check.get(), schema, expected.size(), expected, {});
+
+  std::vector<Upgrade_issue> table_issues;
+  std::vector<Upgrade_issue> other_tables;
+  std::vector<Upgrade_issue> routine_issues;
+  std::vector<Upgrade_issue> other_routines;
+  std::vector<Upgrade_issue> trigger_issues;
+  std::vector<Upgrade_issue> other_triggers;
+  std::vector<Upgrade_issue> event_issues;
+  std::vector<Upgrade_issue> other_events;
+
+  for (const auto &item : expected) {
+    switch (item.object_type) {
+      case Upgrade_issue::Object_type::TRIGGER:
+        (item.table == "t_md5" ? trigger_issues : other_triggers)
+            .push_back(item);
+        [[fallthrough]];
+      case Upgrade_issue::Object_type::COLUMN:
+      case Upgrade_issue::Object_type::INDEX:
+      case Upgrade_issue::Object_type::TABLE:
+      case Upgrade_issue::Object_type::VIEW:
+        (item.table == "t_md5" ? table_issues : other_tables).push_back(item);
+        break;
+      case Upgrade_issue::Object_type::ROUTINE:
+        (item.table == "p_md5" ? routine_issues : other_routines)
+            .push_back(item);
+        break;
+      case Upgrade_issue::Object_type::EVENT:
+        (item.table == "e_md5" ? event_issues : other_events).push_back(item);
+        break;
+      default:
+        FAIL() << "Unexpected fixture object type";
+    }
+  }
+
+  TEST_TABLE_FILTERING(check.get(), schema + ".t_md5", expected.size(),
+                       table_issues, other_tables);
+  TEST_ROUTINE_FILTERING(check.get(), schema + ".p_md5", expected.size(),
+                         routine_issues, other_routines);
+  TEST_TRIGGER_FILTERING(check.get(), schema + ".t_md5.tr_md5", expected.size(),
+                         trigger_issues, other_triggers);
+  TEST_EVENT_FILTERING(check.get(), schema + ".e_md5", expected.size(),
+                       event_issues, other_events);
+}
+
+TEST_F(MySQL_upgrade_check_test,
+       removed_legacy_hashing_functions_without_show_view) {
+  SKIP_IF_NOT_5_7_UP_TO(Version(9, 6, 0));
+
+  const std::string schema = "aaa_test_legacy_hashing_view_access";
+  PrepareTestDatabase(schema);
+  ASSERT_NO_THROW(
+      session->execute("CREATE TABLE t (val VARCHAR(32), "
+                       "h VARCHAR(32) AS (MD5(val)) STORED)"));
+  ASSERT_NO_THROW(
+      session->execute("CREATE VIEW v AS SELECT MD5(val) AS h FROM t"));
+  ASSERT_NO_THROW(session->execute(
+      "CREATE USER 'legacy_hashing_reader'@'%' IDENTIFIED BY 'testpass'"));
+  shcore::Scoped_callback cleanup(
+      [&]() { session->execute("DROP USER 'legacy_hashing_reader'@'%'"); });
+  ASSERT_NO_THROW(session->execute(
+      "GRANT SELECT, PROCESS ON *.* TO 'legacy_hashing_reader'@'%'"));
+
+  auto connection_options = Connection_options(_mysql_uri);
+  connection_options.set_user("legacy_hashing_reader");
+  connection_options.set_password("testpass");
+  auto reader = mysqlshdk::db::mysql::Session::create();
+  reader->connect(connection_options);
+  auto reader_pool =
+      std::make_shared<mysqlshdk::db::Session_pool>(connection_options, 1);
+
+  const auto result = reader->query(
+      "SELECT VIEW_DEFINITION FROM information_schema.views "
+      "WHERE TABLE_SCHEMA = '" +
+      schema + "' AND TABLE_NAME = 'v'");
+  const auto row = result->fetch_one();
+  ASSERT_NE(nullptr, row);
+  // An inaccessible view has an empty definition, not a SQL NULL.
+  ASSERT_FALSE(row->is_null(0));
+  EXPECT_TRUE(row->get_string_view(0).empty());
+
+  auto filters = default_filtering_options();
+  filters.schemas().include(schema);
+  Checker_cache filtered_cache(filters);
+  const auto check = get_removed_legacy_hashing_functions_check(info);
+  ASSERT_NO_THROW(issues =
+                      check->run({reader, info, reader_pool, &filtered_cache}));
+  ASSERT_EQ(1, issues.size());
+  EXPECT_ISSUE(issues[0], schema, "t", "h", Upgrade_issue::ERROR);
+  EXPECT_EQ(Upgrade_issue::Object_type::COLUMN, issues[0].object_type);
+  EXPECT_EQ(check->get_name(), issues[0].check_name);
+  EXPECT_EQ(
+      "Stored generated column uses removed function MD5 "
+      "(consider using SHA2 or an alternative approach instead)",
+      issues[0].description);
+}
+
+TEST_F(MySQL_upgrade_check_test, removed_legacy_hashing_functions_sql_mode) {
+  SKIP_IF_NOT_5_7_UP_TO(Version(9, 6, 0));
+
+  const auto saved_sql_mode =
+      session->query("SELECT @@SESSION.sql_mode")->fetch_one()->get_string(0);
+  shcore::Scoped_callback reset_sql_mode(
+      [&]() { session->executef("SET SESSION sql_mode = ?", saved_sql_mode); });
+  const std::string schema = "aaa_test_legacy_hashing_sql_mode";
+  PrepareTestDatabase(schema);
+  ASSERT_NO_THROW(session->execute("CREATE TABLE t (val VARCHAR(64))"));
+  std::vector<Upgrade_issue> expected;
+  const std::string sql_modes[] = {"", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES",
+                                   "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"};
+
+  for (const auto &sql_mode : sql_modes) {
+    SCOPED_TRACE(sql_mode);
+    const bool no_backslash_escapes =
+        sql_mode.find("NO_BACKSLASH_ESCAPES") != std::string::npos;
+    const bool ansi_quotes = sql_mode.find("ANSI_QUOTES") != std::string::npos;
+    session->executef("SET SESSION sql_mode = ?", sql_mode);
+
+    for (const std::string function : {"MD5", "SHA1", "SHA"}) {
+      for (const char quote : {'\'', '"'}) {
+        const auto suffix = shcore::str_lower(function) +
+                            (quote == '\'' ? "_sq" : "_dq") +
+                            (no_backslash_escapes ? "_nbe" : "_escaped") +
+                            (ansi_quotes ? "_ansi" : "");
+        const bool quoted_identifier = ansi_quotes && quote == '"';
+        const auto argument =
+            quoted_identifier
+                ? std::string{R"sql((SELECT 1 AS "a\"))sql"}
+                : std::string(1, quote) +
+                      (no_backslash_escapes ? "\\" : "plain") + quote;
+        const char literal_quote = ansi_quotes ? '\'' : quote;
+        const auto expression = "CONCAT(" + argument + ", " + function +
+                                "(1), " + std::string(1, literal_quote) +
+                                "MD5(2) SHA1(2) SHA(2)" + literal_quote + ")";
+
+        if (!no_backslash_escapes && !quoted_identifier) {
+          // The apparent call is inside a literal containing an escaped
+          // backslash and quote.
+          ASSERT_NO_THROW(session->execute(
+              "CREATE PROCEDURE p_literal_" + suffix + "() SELECT " +
+              std::string(1, quote) + std::string(3, '\\') + quote + ", " +
+              function + "(1)" + quote));
+        }
+
+        ASSERT_NO_THROW(session->execute("CREATE PROCEDURE p_" + suffix +
+                                         "() SELECT " + expression));
+        ASSERT_NO_THROW(session->execute(
+            "CREATE FUNCTION f_" + suffix +
+            "() RETURNS VARCHAR(64) DETERMINISTIC NO SQL RETURN " +
+            expression));
+        ASSERT_NO_THROW(session->execute(
+            "CREATE TRIGGER tr_" + suffix +
+            " BEFORE INSERT ON t FOR EACH ROW SET NEW.val = " + expression));
+        ASSERT_NO_THROW(session->execute(
+            "CREATE EVENT e_" + suffix +
+            " ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DISABLE DO "
+            "SELECT " +
+            expression));
+
+        for (const std::string kind :
+             {"Procedure", "Function", "Trigger", "Event"}) {
+          Upgrade_issue issue;
+          issue.schema = schema;
+          issue.level = Upgrade_issue::WARNING;
+          issue.check_name = ids::k_removed_legacy_hashing_functions_check;
+          issue.description =
+              kind + " uses removed function " + function +
+              " (consider using SHA2 or an alternative approach instead)";
+
+          if (kind == "Trigger") {
+            issue.table = "t";
+            issue.column = "tr_" + suffix;
+            issue.object_type = Upgrade_issue::Object_type::TRIGGER;
+          } else {
+            issue.table = (kind == "Procedure"  ? "p_"
+                           : kind == "Function" ? "f_"
+                                                : "e_") +
+                          suffix;
+            issue.object_type = kind == "Event"
+                                    ? Upgrade_issue::Object_type::EVENT
+                                    : Upgrade_issue::Object_type::ROUTINE;
+          }
+
+          expected.push_back(std::move(issue));
+        }
+      }
+    }
+  }
+
+  // Objects with different saved modes must be checked together correctly.
+  for (const auto &checking_mode : sql_modes) {
+    SCOPED_TRACE(checking_mode);
+    session->executef("SET SESSION sql_mode = ?", checking_mode);
+    auto filters = default_filtering_options();
+    filters.schemas().include(schema);
+    Checker_cache filtered_cache(filters);
+    const auto check = get_removed_legacy_hashing_functions_check(info);
+    ASSERT_NO_THROW(
+        issues = check->run({session, info, session_pool, &filtered_cache}));
+    ASSERT_EQ(expected.size(), issues.size());
+
+    for (const auto &item : expected) {
+      SCOPED_TRACE(item.get_db_object());
+      const auto index = find_issue(issues, schema, item.table, item.column);
+      ASSERT_LT(index, issues.size());
+      const auto &actual = issues[index];
+      EXPECT_ISSUE(actual, schema, item.table, item.column, item.level);
+      EXPECT_EQ(item.object_type, actual.object_type);
+      EXPECT_EQ(item.check_name, actual.check_name);
+      EXPECT_EQ(item.description, actual.description);
+      EXPECT_TRUE(actual.doclink.empty());
+      EXPECT_TRUE(actual.group.empty());
+    }
+  }
+}
+
+TEST_F(MySQL_upgrade_check_test,
+       removed_legacy_hashing_functions_dollar_identifiers) {
+  SKIP_IF_NOT_5_7_UP_TO(Version(9, 6, 0));
+
+  const std::string schema = "aaa_test_legacy_hashing_dollar_identifiers";
+  PrepareTestDatabase(schema);
+  ASSERT_NO_THROW(
+      session->execute("CREATE TABLE t (val VARCHAR(32), "
+                       "h VARCHAR(32) AS (MD5(val)) STORED)"));
+  ASSERT_NO_THROW(
+      session->execute("CREATE PROCEDURE p_safe() SELECT 1 AS a$b$"));
+  ASSERT_NO_THROW(
+      session->execute("CREATE PROCEDURE p_hash() SELECT 1 AS a$b$, SHA1(1)"));
+
+  auto filters = default_filtering_options();
+  filters.schemas().include(schema);
+  Checker_cache filtered_cache(filters);
+  const auto check = get_removed_legacy_hashing_functions_check(info);
+  ASSERT_NO_THROW(
+      issues = check->run({session, info, session_pool, &filtered_cache}));
+  ASSERT_EQ(2, issues.size());
+  const auto column_index = find_issue(issues, schema, "t", "h");
+  ASSERT_LT(column_index, issues.size());
+  const auto &column_issue = issues[column_index];
+  EXPECT_ISSUE(column_issue, schema, "t", "h", Upgrade_issue::ERROR);
+  EXPECT_EQ(Upgrade_issue::Object_type::COLUMN, column_issue.object_type);
+  EXPECT_EQ(check->get_name(), column_issue.check_name);
+  EXPECT_EQ(
+      "Stored generated column uses removed function MD5 "
+      "(consider using SHA2 or an alternative approach instead)",
+      column_issue.description);
+
+  const auto routine_index = find_issue(issues, schema, "p_hash", "");
+  ASSERT_LT(routine_index, issues.size());
+  const auto &routine_issue = issues[routine_index];
+  EXPECT_ISSUE(routine_issue, schema, "p_hash", "", Upgrade_issue::WARNING);
+  EXPECT_EQ(Upgrade_issue::Object_type::ROUTINE, routine_issue.object_type);
+  EXPECT_EQ(check->get_name(), routine_issue.check_name);
+  EXPECT_EQ(
+      "Procedure uses removed function SHA1 "
+      "(consider using SHA2 or an alternative approach instead)",
+      routine_issue.description);
+}
+
+TEST_F(MySQL_upgrade_check_test,
+       removed_legacy_hashing_functions_sql_routines_only) {
+  const std::string schema = "aaa_test_legacy_hashing_routines";
+  PrepareTestDatabase(schema);
+
+  // Exercise the metadata query with external routines even on servers that
+  // cannot create them, such as MySQL 5.7 and 8.4.
+  ASSERT_NO_THROW(
+      session->execute("CREATE TABLE routines (routine_schema VARCHAR(64), "
+                       "routine_name VARCHAR(64), routine_type VARCHAR(9), "
+                       "routine_body VARCHAR(8), routine_definition TEXT, "
+                       "sql_mode VARCHAR(1024) DEFAULT '')"));
+  ASSERT_NO_THROW(session->execute(
+      "INSERT INTO routines (routine_schema, routine_name, routine_type, "
+      "routine_body, routine_definition) VALUES "
+      "('test', 'f_sql', 'FUNCTION', 'SQL', 'RETURN MD5(1)'), "
+      "('test', 'p_sql', 'PROCEDURE', 'SQL', 'SELECT SHA1(1)'), "
+      "('test', 'f_js', 'FUNCTION', 'EXTERNAL', 'return 42; // MD5(x)'), "
+      "('test', 'p_js', 'PROCEDURE', 'EXTERNAL', "
+      "'function SHA(value) { return value; } SHA(1);'), "
+      "('test', 'hidden', 'FUNCTION', 'SQL', NULL)"));
+
+  const auto check = get_removed_legacy_hashing_functions_check(info);
+  const auto sql_check = dynamic_cast<const Sql_upgrade_check *>(check.get());
+  ASSERT_NE(nullptr, sql_check);
+  const auto &queries = sql_check->get_queries();
+  const auto routine_query =
+      std::ranges::find_if(queries, [](const auto &query) {
+        return query.second == Upgrade_issue::Object_type::ROUTINE;
+      });
+  ASSERT_NE(queries.end(), routine_query);
+
+  auto query =
+      shcore::str_replace(routine_query->first, "information_schema", schema);
+  query = shcore::str_replace(query, "<<schema_and_routine_filter>>", "1");
+  auto result = session->query(query);
+  std::vector<std::string> routines;
+
+  while (const auto row = result->fetch_one()) {
+    routines.emplace_back(row->get_string(1));
+  }
+
+  EXPECT_THAT(routines, testing::UnorderedElementsAre("f_sql", "p_sql"));
+}
+
+TEST_F(MySQL_upgrade_check_test,
+       removed_legacy_hashing_functions_ignores_literals_and_comments) {
+  SKIP_IF_NOT_5_7_UP_TO(Version(9, 6, 0));
+
+  const std::string schema = "aaa_test_legacy_hashing_safe";
+  PrepareTestDatabase(schema);
+  auto check = get_removed_legacy_hashing_functions_check(info);
+
+  ASSERT_NO_THROW(session->execute(
+      "CREATE TABLE safe (val VARCHAR(64), "
+      "literal_md5 VARCHAR(64) DEFAULT 'MD5(x)', "
+      "literal_sha1 VARCHAR(64) DEFAULT 'SHA1(x)', "
+      "literal_sha VARCHAR(64) DEFAULT 'SHA(x)', "
+      "stored_hash VARCHAR(64) AS (SHA2(val, 256)) STORED, "
+      "virtual_hash VARCHAR(64) AS (SHA2(val, 256)) VIRTUAL)"));
+  ASSERT_NO_THROW(
+      session->execute("CREATE VIEW v_safe AS SELECT SHA2(val, 256) AS h, "
+                       "'MD5() SHA1() SHA()' AS literal FROM safe"));
+  ASSERT_NO_THROW(
+      session->execute("CREATE PROCEDURE p_safe() BEGIN\n"
+                       "-- MD5('value')\n"
+                       "# SHA1('value')\n"
+                       "/* SHA('value') */\n"
+                       "SELECT 'MD5() SHA1() SHA()', SHA2('value', 256); END"));
+  ASSERT_NO_THROW(session->execute(
+      "CREATE FUNCTION f_safe() RETURNS VARCHAR(64) DETERMINISTIC NO SQL "
+      "RETURN 'MD5() SHA1() SHA()'"));
+  ASSERT_NO_THROW(session->execute(
+      "CREATE TRIGGER tr_safe BEFORE INSERT ON safe FOR EACH ROW "
+      "SET NEW.val = SHA2(NEW.val, 256)"));
+  ASSERT_NO_THROW(session->execute(
+      "CREATE EVENT e_safe ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY "
+      "DISABLE DO SELECT 'MD5() SHA1() SHA()'"));
+
+  if (_target_server_version >= Version(8, 0, 13)) {
+    ASSERT_NO_THROW(
+        session->execute("ALTER TABLE safe ADD COLUMN default_hash VARCHAR(64) "
+                         "DEFAULT (SHA2('value', 256)), "
+                         "ADD INDEX functional_hash ((SHA2(val, 256)))"));
+  }
+
+  if (_target_server_version >= Version(8, 0, 16)) {
+    ASSERT_NO_THROW(
+        session->execute("ALTER TABLE safe ADD CONSTRAINT check_safe "
+                         "CHECK (SHA2(val, 256) <> '')"));
+  }
+
+  auto filters = default_filtering_options();
+  filters.schemas().include(schema);
+  Checker_cache filtered_cache(filters);
+  ASSERT_NO_THROW(
+      issues = check->run({session, info, session_pool, &filtered_cache}));
+  EXPECT_TRUE(issues.empty());
+}
+
+TEST_F(MySQL_upgrade_check_test,
+       removed_legacy_hashing_functions_invisible_columns) {
+  SKIP_IF_NOT_BETWEEN(Version(8, 0, 23), Version(9, 5, 99));
+
+  const std::string schema = "aaa_test_legacy_hashing_invisible";
+  PrepareTestDatabase(schema);
+  auto check = get_removed_legacy_hashing_functions_check(info);
+
+  ASSERT_NO_THROW(session->execute(
+      "CREATE TABLE t (val VARCHAR(64), "
+      "stored_hash VARCHAR(32) AS (MD5(val)) STORED INVISIBLE, "
+      "virtual_hash VARCHAR(32) AS (MD5(val)) VIRTUAL INVISIBLE, "
+      "default_hash VARCHAR(32) DEFAULT (MD5('value')) INVISIBLE, "
+      "literal_default VARCHAR(64) DEFAULT 'MD5(x)' INVISIBLE, "
+      "safe_default_hash VARCHAR(64) DEFAULT (SHA2('value', 256)) INVISIBLE)"));
+
+  auto filters = default_filtering_options();
+  filters.schemas().include(schema);
+  Checker_cache filtered_cache(filters);
+  ASSERT_NO_THROW(
+      issues = check->run({session, info, session_pool, &filtered_cache}));
+  ASSERT_EQ(3, issues.size());
+  EXPECT_FIND_ISSUE(schema, "t", "stored_hash", Upgrade_issue::ERROR,
+                    "Stored generated column uses removed function MD5 "
+                    "(consider using SHA2 or an alternative approach instead)");
+  EXPECT_FIND_ISSUE(schema, "t", "virtual_hash", Upgrade_issue::ERROR,
+                    "Virtual generated column uses removed function MD5 "
+                    "(consider using SHA2 or an alternative approach instead)");
+  EXPECT_FIND_ISSUE(schema, "t", "default_hash", Upgrade_issue::ERROR,
+                    "Column default uses removed function MD5 "
+                    "(consider using SHA2 or an alternative approach instead)");
+
+  for (const auto &issue : issues) {
+    EXPECT_EQ(Upgrade_issue::Object_type::COLUMN, issue.object_type);
+    EXPECT_EQ(check->get_name(), issue.check_name);
+    EXPECT_TRUE(issue.doclink.empty());
+    EXPECT_TRUE(issue.group.empty());
+  }
+}
+
 TEST_F(MySQL_upgrade_check_test, groupby_asc_desc_syntax) {
   SKIP_IF_NOT_5_7_UP_TO(Version(8, 0, 13));
 
@@ -2533,6 +3204,109 @@ TEST_F(MySQL_upgrade_check_test, sys_vars_allowed_values) {
   EXPECT_FIND_ISSUE("explicit_defaults_for_timestamp", "", "",
                     Upgrade_issue::ERROR,
                     "variable is set to '0', allowed values include: 1.");
+}
+
+TEST_F(MySQL_upgrade_check_test, sys_vars_optimizer_switch) {
+  // BUG#39875290: validate the generated metadata through the sysVars check,
+  // including versions whose identical snapshots are removed by the generator.
+  struct Test_case {
+    Version source;
+    Version target;
+    std::string value;
+    std::string invalid_value;
+  };
+
+  const Test_case cases[] = {
+      {Version(8, 0, 20), Version(8, 0, 21), "hypergraph_optimizer=off",
+       "hypergraph_optimizer=off"},
+      {Version(8, 0, 21), Version(8, 0, 22), "hypergraph_optimizer=off", ""},
+      {Version(8, 0, 21), Version(8, 0, 22), "hypergraph_optimizer=on",
+       "hypergraph_optimizer=on"},
+      {Version(8, 0, 22), Version(8, 1, 0), "hash_set_operations=on",
+       "hash_set_operations=on"},
+      {Version(8, 1, 0), Version(8, 2, 0),
+       "hypergraph_optimizer=off,hash_set_operations=on", ""},
+      {Version(8, 1, 0), Version(8, 2, 0),
+       "hypergraph_optimizer=off,hash_set_operations=off", ""},
+      {Version(8, 4, 9), Version(8, 4, 11),
+       "hypergraph_optimizer=off,hash_set_operations=on", ""},
+      {Version(8, 4, 9), Version(8, 4, 11),
+       "hypergraph_optimizer=off,hash_set_operations=off", ""},
+      {Version(8, 4, 9), Version(8, 4, 11), "hypergraph_optimizer=on",
+       "hypergraph_optimizer=on"},
+      {Version(8, 4, 9), Version(9, 0, 0), "hypergraph_optimizer=on", ""},
+      {Version(9, 0, 0), Version(9, 3, 0), "hypergraph_optimizer=on", ""},
+      {Version(9, 3, 0), Version(9, 3, 1), "hypergraph_optimizer=off", ""},
+      {Version(9, 3, 0), Version(9, 3, 1), "hypergraph_optimizer=on", ""},
+      {Version(9, 3, 1), Version(9, 7, 0), "hypergraph_optimizer=off", ""},
+      {Version(9, 3, 1), Version(9, 7, 0), "hypergraph_optimizer=on", ""},
+      {Version(9, 7, 0), k_shell_version,
+       "hypergraph_optimizer=off,hash_set_operations=on", ""},
+      {Version(9, 7, 0), k_shell_version,
+       "hypergraph_optimizer=on,hash_set_operations=off", ""},
+      {Version(8, 4, 9), Version(8, 4, 11),
+       "hypergraph_optimizer=off,hash_set_operations=on,unknown_flag=on",
+       "unknown_flag=on"}};
+
+  for (const auto &test : cases) {
+    SCOPED_TRACE(test.source.get_base() + " -> " + test.target.get_base() +
+                 ": " + test.value);
+    info.server_version = test.source;
+    info.target_version = test.target;
+    Sysvar_check check(info);
+
+    Upgrade_check_options options;
+    Checker_cache temp_cache(options.filters);
+    override_sysvar(&temp_cache, "optimizer_switch", test.value,
+                    "COMMAND_LINE");
+    const auto result = check.run({session, info, session_pool, &temp_cache});
+    const auto issue = std::ranges::find_if(result, [](const auto &item) {
+      return item.schema == "optimizer_switch";
+    });
+
+    if (test.invalid_value.empty()) {
+      EXPECT_EQ(result.end(), issue);
+    } else {
+      ASSERT_NE(result.end(), issue);
+      EXPECT_EQ(Upgrade_issue::ERROR, issue->level);
+      EXPECT_TRUE(shcore::str_beginswith(
+          issue->description,
+          "variable value includes '" + test.invalid_value + "',"))
+          << issue->description;
+    }
+  }
+}
+
+TEST_F(MySQL_upgrade_check_test, sys_vars_optimizer_switch_server_value) {
+  SKIP_IF_NOT_BETWEEN(Version(8, 2, 0), Version(8, 4, 999));
+
+  for (const auto &hash_value : {"on", "off"}) {
+    SCOPED_TRACE(hash_value);
+    session->execute(
+        std::string("SET SESSION optimizer_switch = 'hash_set_operations=") +
+        hash_value + "'");
+    const auto value = session->query("SELECT @@SESSION.optimizer_switch")
+                           ->fetch_one()
+                           ->get_string(0);
+    ASSERT_NE(std::string::npos, value.find("hypergraph_optimizer=off"));
+
+    // Explicitly setting a single flag yields the entire effective value.
+    // Mark it as configured so the check validates it instead of skipping a
+    // COMPILED default. The server's global configuration is unchanged.
+    for (const auto &target : {Version(8, 4, 11), k_shell_version}) {
+      SCOPED_TRACE(target.get_base());
+      info.target_version = target;
+      Sysvar_check check(info);
+      Upgrade_check_options options;
+      Checker_cache temp_cache(options.filters);
+      override_sysvar(&temp_cache, "optimizer_switch", value, "COMMAND_LINE");
+      const auto result = check.run({session, info, session_pool, &temp_cache});
+
+      for (const auto &issue : result) {
+        EXPECT_NE("optimizer_switch", issue.schema) << issue.description;
+      }
+    }
+  }
 }
 
 TEST_F(MySQL_upgrade_check_test, sys_vars_allowed_values_57) {
@@ -4949,20 +5723,6 @@ extern std::unordered_map<std::string, Version> k_latest_versions;
 extern std::string check_for_version_suggestion(const Version &serverVersion,
                                                 const Version &targetVersion);
 
-Version get_next_series(const Version &version) {
-  if (version.get_major() == 8 && version.get_minor() == 0) {
-    return Version(8, 4, 0);
-  }
-  return Version(version.get_major() + 1, 0, 0);
-}
-
-std::string get_next_series_key(const Version &version) {
-  if (version.get_major() == 8 && version.get_minor() == 0) {
-    return "8.4";
-  }
-  return std::to_string(version.get_major() + 1);
-}
-
 #define EXPECT_NEXT_LTS(version, next_lts, key) \
   expect_next_lts(version, next_lts, key, __FILE__, __LINE__)
 
@@ -4984,7 +5744,16 @@ TEST_F(MySQL_upgrade_check_test, get_next_suggested_lts_version) {
     EXPECT_EQ(expected_key, actual_key);
   };
 
-  // Next LTS for all under 8.0.0 leads is the latest 8.0.X
+  auto latest_by_key = [](const std::string &key) {
+    const auto item = k_latest_versions.find(key);
+    return item == k_latest_versions.end()
+               ? std::make_pair(std::optional<Version>{}, std::string{})
+               : std::make_pair(std::optional<Version>{item->second},
+                                item->first);
+  };
+
+  // 8.0 has reached EOL, but the upgrade checker keeps a fixed 8.0.46
+  // intermediate suggestion for pre-8.0 sources.
   EXPECT_NEXT_LTS(Version(5, 7, 44), k_latest_versions.at("8.0"), "8.0");
 
   // BUG#36930714 - Hard sanity checks on expected suggested versions
@@ -4992,11 +5761,7 @@ TEST_F(MySQL_upgrade_check_test, get_next_suggested_lts_version) {
   EXPECT_NEXT_LTS(Version(8, 0, 11), k_latest_versions.at("8.4"), "8.4");
   EXPECT_NEXT_LTS(Version(8, 0, 25), k_latest_versions.at("8.4"), "8.4");
   {
-    auto lts9it = k_latest_versions.find(
-        get_first_lts_version(Version(9, 0)).get_short());
-    auto ver9 = lts9it == k_latest_versions.end() ? std::optional<Version>()
-                                                  : lts9it->second;
-    auto ver9key = lts9it == k_latest_versions.end() ? "" : lts9it->first;
+    const auto [ver9, ver9key] = latest_by_key("9.7");
     EXPECT_NEXT_LTS(Version(8, 4, 0), ver9, ver9key);
     EXPECT_NEXT_LTS(Version(8, 4, 1), ver9, ver9key);
   }
@@ -5007,80 +5772,20 @@ TEST_F(MySQL_upgrade_check_test, get_next_suggested_lts_version) {
     EXPECT_NEXT_LTS(Version(8, 0, index), k_latest_versions.at("8.4"), "8.4");
   }
 
-  Version first_lts;
+  EXPECT_NEXT_LTS(Version(8, 1, 0), k_latest_versions.at("8.4"), "8.4");
+  EXPECT_NEXT_LTS(Version(8, 3, 0), k_latest_versions.at("8.4"), "8.4");
+  EXPECT_NEXT_LTS(Version(9, 0, 0), k_latest_versions.at("9.7"), "9.7");
+  EXPECT_NEXT_LTS(Version(9, 6, 0), k_latest_versions.at("9.7"), "9.7");
 
-  // For all the LTS releases the next LTS is next in the series
-  // For all innovation releases the next LTS is the latest in the series
-  int major, minor, patch;
-  for (major = 8; major < mysqlshdk::utils::k_shell_version.get_major();
-       major++) {
-    first_lts = get_first_lts_version(Version(major, 0));
-
-    // All innovation versions next LTS is the latest version in the series
-    auto first_innovation = get_first_innovation_version(Version(major, 0));
-    for (minor = first_innovation.get_minor(); minor < first_lts.get_minor();
-         minor++) {
-      Version innovation(major, minor, 0);
-      EXPECT_NEXT_LTS(innovation, k_latest_versions.at(first_lts.get_short()),
-                      first_lts.get_short());
-    }
-
-    // All LTS version next LTS is the latest version in the next series
-    Version series(major, minor, 0);
-
-    for (patch = 0;
-         patch < k_latest_versions.at(series.get_short()).get_patch();
-         patch++) {
-      Version lts(major, minor, patch);
-      auto next_lts = get_first_lts_version(get_next_series(lts));
-      auto item = k_latest_versions.find(next_lts.get_short());
-
-      std::optional<Version> expected_version;
-      std::string expected_key = "";
-
-      // if no LTS version was released yet, the latest innovation in the next
-      // series is latest, and no suggestion should be required
-      if (item != k_latest_versions.end()) {
-        expected_version = item->second;
-        expected_key = item->first;
-      }
-
-      EXPECT_NEXT_LTS(lts, expected_version, expected_key);
-    }
+  {
+    const auto [version, key] = latest_by_key("28.4");
+    EXPECT_NEXT_LTS(Version(9, 7, 0), version, key);
+    EXPECT_NEXT_LTS(Version(9, 7, 1), version, key);
+    EXPECT_NEXT_LTS(Version(26, 7, 0), version, key);
+    EXPECT_NEXT_LTS(Version(26, 7, 1), version, key);
   }
 
-  // Now verifies the current shell version series
-  first_lts = get_first_lts_version(mysqlshdk::utils::k_shell_version);
-  auto next_series_first_lts =
-      get_first_lts_version(get_next_series(mysqlshdk::utils::k_shell_version));
-  std::string key, next_series_key;
-  std::optional<Version> next_lts, next_series_lts;
-  if (mysqlshdk::utils::k_shell_version >= first_lts) {
-    key = first_lts.get_short();
-    next_lts = k_latest_versions.at(key);
-  }
-  if (k_latest_versions.contains(next_series_first_lts.get_short())) {
-    next_series_key = next_series_first_lts.get_short();
-    next_series_lts = k_latest_versions.at(next_series_key);
-  }
-
-  // next lts for innovation line is the latest lts in that series
-  auto first_innovation =
-      get_first_innovation_version(mysqlshdk::utils::k_shell_version);
-  for (minor = first_innovation.get_minor(); minor < first_lts.get_minor();
-       minor++) {
-    Version innovation(mysqlshdk::utils::k_shell_version.get_major(), minor, 0);
-    EXPECT_NEXT_LTS(innovation, next_lts, key);
-  }
-
-  // next lts for lts line is the latest lts in the next series
-  for (patch = 0; patch < mysqlshdk::utils::k_shell_version.get_patch();
-       patch++) {
-    Version lts(major, minor, patch);
-    EXPECT_NEXT_LTS(lts, next_series_lts, next_series_key);
-  }
-
-  // The current version (latest) never has a next series LTS
+  EXPECT_NEXT_LTS(Version(28, 4, 0), {}, "");
   EXPECT_NEXT_LTS(mysqlshdk::utils::k_shell_version, {}, "");
 }
 
@@ -5118,6 +5823,8 @@ TEST_F(MySQL_upgrade_check_test, suggested_version_check) {
             .c_str());
   };
 
+  const auto has_lts_28_04 = k_latest_versions.contains("28.4");
+
   CHECK_MSG_EMPTY(Version(5, 7, 44), Version(8, 0, 0));
   CHECK_MSG_EMPTY(Version(5, 7, 44), Version(8, 0, 37));
   CHECK_MSG_SUGGEST(Version(5, 7, 44), Version(8, 1, 0), "8.0");
@@ -5129,7 +5836,7 @@ TEST_F(MySQL_upgrade_check_test, suggested_version_check) {
        index++) {
     CHECK_MSG_EMPTY(Version(8, 0, 0), Version(8, 0, index));
     CHECK_MSG_EMPTY(Version(8, 0, index),
-                    get_first_lts_version(Version(8, 0, 0)));
+                    mysqlshdk::utils::version::first_lts(Version(8, 0, 0)));
     CHECK_MSG_SUGGEST(Version(8, 0, index), Version(9, 0, 0), "8.4");
   }
 
@@ -5146,74 +5853,24 @@ TEST_F(MySQL_upgrade_check_test, suggested_version_check) {
   {
     // upgrading from any patch version of LTS to the next LTS (any patch) is
     // allowed
-    const auto first_lts = get_first_lts_version(Version(9, 0));
+    const auto first_lts = mysqlshdk::utils::version::first_lts(Version(9, 0));
     CHECK_MSG_EMPTY(Version(8, 4, 1), first_lts);
     CHECK_MSG_EMPTY(Version(8, 4, 1),
                     Version(first_lts.get_major(), first_lts.get_minor(), 1));
   }
 
-  // For all the LTS releases (including the initial innovation releses in the
-  // series) the next LTS is the latest LTS release in the series
-  int major, minor, patch;
-  for (major = 8; major < mysqlshdk::utils::k_shell_version.get_major();
-       major++) {
-    auto first_lts = get_first_lts_version(Version(major, 0));
-    // All innovation versions next LTS is the latest version in the series
-    auto first_innovation = get_first_innovation_version(Version(major, 0));
-    for (minor = first_innovation.get_minor(); minor < first_lts.get_minor();
-         minor++) {
-      Version innovation(major, minor, 0);
-      CHECK_MSG_SUGGEST(innovation, Version(major + 1, 0, 0),
-                        first_lts.get_short());
-    }
+  CHECK_MSG_SUGGEST(Version(8, 4, 1), Version(26, 7, 0), "9.7");
+  CHECK_MSG_SUGGEST(Version(9, 0, 0), Version(26, 7, 0), "9.7");
+  CHECK_MSG_SUGGEST(Version(9, 6, 0), Version(26, 7, 0), "9.7");
+  CHECK_MSG_EMPTY(Version(9, 7, 1), Version(26, 7, 0));
 
-    // All LTS versions next LTS is the latest LTS in the next series
-    Version series(major, minor, 0);
-    for (patch = 0;
-         patch < k_latest_versions.at(series.get_short()).get_patch();
-         patch++) {
-      Version lts(major, minor, patch);
-      auto next_lts = get_first_lts_version(get_next_series(lts));
-      auto item = k_latest_versions.find(next_lts.get_short());
-
-      // if no LTS version was released yet for the next series, no suggest
-      // message should be displayed
-      if (item == k_latest_versions.end()) {
-        CHECK_MSG_EMPTY(lts, get_next_series(next_lts));
-      } else {
-        CHECK_MSG_SUGGEST(lts, get_next_series(item->second), item->first);
-      }
-    }
+  if (has_lts_28_04) {
+    CHECK_MSG_SUGGEST(Version(26, 7, 0), Version(28, 7, 0), "28.4");
+  } else {
+    CHECK_MSG_EMPTY(Version(26, 7, 0), Version(28, 7, 0));
   }
 
-  // Now verifies the current shell version series
-  auto first_lts = get_first_lts_version(mysqlshdk::utils::k_shell_version);
-  auto next_series_first_lts =
-      get_first_lts_version(get_next_series(mysqlshdk::utils::k_shell_version));
-  std::string key;
-  std::optional<Version> next_lts;
-  if (mysqlshdk::utils::k_shell_version >= first_lts) {
-    key = first_lts.get_short();
-    next_lts = k_latest_versions.at(key);
-    major = first_lts.get_major() + 1;
-
-    auto first_innovation =
-        get_first_innovation_version(mysqlshdk::utils::k_shell_version);
-    for (minor = first_innovation.get_minor(); minor < first_lts.get_minor();
-         minor++) {
-      Version innovation(mysqlshdk::utils::k_shell_version.get_major(), minor,
-                         0);
-
-      CHECK_MSG_SUGGEST(innovation, Version(major, 0, 0), key);
-    }
-
-    // next series lts does not exist for the lts line of the latest series
-    for (patch = 0; patch < mysqlshdk::utils::k_shell_version.get_patch();
-         patch++) {
-      Version lts(mysqlshdk::utils::k_shell_version.get_major(), minor, patch);
-      CHECK_MSG_EMPTY(lts, Version(major, 0, 0));
-    }
-  }
+  CHECK_MSG_EMPTY(mysqlshdk::utils::k_shell_version, Version(26, 10, 0));
 }
 
 TEST_F(MySQL_upgrade_check_test, incomplete_roles_privileges) {
@@ -5408,7 +6065,7 @@ TEST_F(MySQL_upgrade_check_test, invalid_foreign_key_reference_check) {
   EXPECT_EQ(
       "invalid foreign key defined as "
       "'child_ccc_full_fk_to_non_unique_index(a,b)' references a non unique "
-      "key at table 'parent'.",
+      "key at table 'fk_invalid_reference.parent'.",
       issue_table1.description);
 
   auto issue_table2 =
@@ -5422,7 +6079,7 @@ TEST_F(MySQL_upgrade_check_test, invalid_foreign_key_reference_check) {
       "invalid foreign key defined as "
       "'fk_invalid_reference.child_bbb_partial_fk_to_unique_index(a)' "
       "references a "
-      "partial key at table 'parent'.",
+      "partial key at table 'fk_invalid_reference.parent'.",
       issue_table2.description);
 
   auto issue_table3 = *find_issue("child_aaa_partial_fk_to_primary_ibfk_1");
@@ -5433,7 +6090,7 @@ TEST_F(MySQL_upgrade_check_test, invalid_foreign_key_reference_check) {
   EXPECT_EQ(
       "invalid foreign key defined as "
       "'fk_invalid_reference.child_aaa_partial_fk_to_primary(a)' "
-      "references a partial key at table 'parent'.",
+      "references a partial key at table 'fk_invalid_reference.parent'.",
       issue_table3.description);
 
   {

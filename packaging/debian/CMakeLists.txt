@@ -25,7 +25,7 @@
 # the source, and at the same time do some modifications to these
 # files
 
-cmake_minimum_required(VERSION 2.8.5)
+cmake_minimum_required(VERSION 3.8.0)
 project(mysh_deb_init NONE)
 
 # ----------------------------------------------------------------------
@@ -72,14 +72,16 @@ endif()
 # custom packaging steps.
 option(COMMUNITY_BUILD "Set to true if this is a community build" ON)
 
+option(BUNDLE_FIDO "Include bundled libfido2 in the package" ON)
+
 if(NOT COMMUNITY_BUILD)
   set(PRODUCT_SUFFIX "-commercial")
   set(CONFLICTING_PRODUCT_SUFFIX "")
-  set(VERSION "${MYSH_VERSION}+commercial-${DEBIAN_REVISION}")
+  set(VERSION "${MYSH_PACKAGE_VERSION}+commercial-${DEBIAN_REVISION}")
 else()
   set(PRODUCT_SUFFIX "")
   set(CONFLICTING_PRODUCT_SUFFIX "-commercial")
-  set(VERSION "${MYSH_VERSION}-${DEBIAN_REVISION}")
+  set(VERSION "${MYSH_PACKAGE_VERSION}-${DEBIAN_REVISION}")
 endif()
 
 # ----------------------------------------------------------------------
@@ -134,6 +136,11 @@ message(STATUS "OS code name    : ${CODENAME}")
 set(EXTRA_CMAKE_OPTS)
 set(DEB_BUILD_DEPS)
 set(DEB_DEPS)
+
+# Always required: mysqlshdk/libs/yparser generates its parsers with bison and
+# drives the generation from a python3 interpreter
+list(APPEND DEB_BUILD_DEPS "bison")
+list(APPEND DEB_BUILD_DEPS "python3")
 if(BUNDLED_SSH_DIR)
   list(APPEND EXTRA_CMAKE_OPTS "-DBUNDLED_SSH_DIR=${BUNDLED_SSH_DIR}")
 else()
@@ -184,7 +191,11 @@ if(HAVE_PYTHON)
 endif()
 
 if(MYSQL_SOURCE_DIR)
-  list(APPEND EXTRA_CMAKE_OPTS "-DMYSQL_SOURCE_DIR=${MYSQL_SOURCE_DIR} -DMYSQL_BUILD_DIR=${MYSQL_SOURCE_DIR}/bld")
+  list(APPEND EXTRA_CMAKE_OPTS "-DMYSQL_SOURCE_DIR=\"${MYSQL_SOURCE_DIR}\"")
+  if(NOT MYSQL_BUILD_DIR)
+    set(MYSQL_BUILD_DIR "${MYSQL_SOURCE_DIR}/bld")
+  endif()
+  list(APPEND EXTRA_CMAKE_OPTS "-DMYSQL_BUILD_DIR=\"${MYSQL_BUILD_DIR}\"")
 endif()
 
 if(WITH_GMOCK OR WITH_TESTS)
@@ -292,11 +303,16 @@ if (MYSQL_SOURCE_DIR)
 file(APPEND "${DEST_DIR}/mysql-shell${PRODUCT_SUFFIX}.install"
 "# For client authentication plugins
 usr/lib/mysql/plugins/*.so
-usr/lib/mysqlsh/libfido2.so*
 # For protobuf library
 usr/lib/mysqlsh/libprotobuf*.so*
 usr/lib/mysqlsh/libabsl_*.so
 ")
+if (BUNDLE_FIDO)
+file(APPEND "${DEST_DIR}/mysql-shell${PRODUCT_SUFFIX}.install"
+"# dependency of client authentication plugins
+usr/lib/mysqlsh/libfido2.so*
+")
+endif()
 endif()
 
 if (BUNDLED_MYSQL_CONFIG_EDITOR OR MYSQL_DIR)

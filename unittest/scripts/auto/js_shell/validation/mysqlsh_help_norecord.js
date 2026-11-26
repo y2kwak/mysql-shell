@@ -226,6 +226,8 @@ Usage: mysqlsh [OPTIONS] [URI]
   --no-password                    Sets empty password and disables prompt for
                                    password.
   -V, --version                    Prints the version of MySQL Shell.
+  --version-with-update            Prints the version of MySQL Shell, including
+                                   the update component.
   --ssl-key=<file_name>            The path to the SSL private key file in PEM
                                    format.
   --ssl-cert=<file_name>           The path to the SSL public key certificate
@@ -248,6 +250,14 @@ Usage: mysqlsh [OPTIONS] [URI]
   --tls-version=<version>          TLS version to use. Allowed values: TLSv1.2,
                                    TLSv1.3.
   --tls-ciphersuites=<name>        TLS v1.3 cipher to use.
+  --tls-kex=<group_list>           TLS key exchange groups to use. Expects a
+                                   colon-separated list.
+  --force-pqc[=<bool>]             Require encrypted connections to use a
+                                   PQC-compatible key exchange. Boolean option,
+                                   default value "false".
+  --use-pqc-sign[=<bool>]          Advertise PQC TLS handshake signature
+                                   algorithms. Boolean option, default value
+                                   "false".
   --auth-method=<method>           Authentication method to use. In case of
                                    classic session, this is the name of the
                                    authentication plugin to use, i.e.

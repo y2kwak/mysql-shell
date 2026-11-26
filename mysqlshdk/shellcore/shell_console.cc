@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2025, Oracle and/or its affiliates.
+ * Copyright (c) 2017, 2026, Oracle and/or its affiliates.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License, version 2.0,
@@ -29,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #ifdef __sun
@@ -142,7 +143,8 @@ class Shell_pager : public IPager {
   }
 
  private:
-  static bool print(void *user_data, const char *text) {
+  static bool print(void *user_data, const char *text,
+                    const shcore::Dictionary_t &) {
     const auto self = static_cast<Shell_pager *>(user_data);
     fprintf(self->m_pager, "%s", text);
     fflush(self->m_pager);
@@ -195,6 +197,7 @@ void log_hook(const shcore::Logger::Log_entry &log, void *data) {
     }
 
     if (show_prefix && shcore::current_logger()->log_allowed()) {
+      shcore::Log_reentrant_protector lock;
       static char color_on[16] = {0};
       static char color_off[16] = {0};
       std::string ts = mysqlshdk::utils::fmttime(
@@ -249,13 +252,14 @@ bool Shell_console::use_json() const {
 
 void Shell_console::dump_json(const char *tag, const std::string &s,
                               const Json_attributes &attribs) const {
-  delegate_print(json_obj(tag, s, attribs).c_str());
+  delegate_print(json_obj(tag, s, attribs).c_str(), attribs);
 }
 
 void Shell_console::raw_print(const std::string &text, Output_stream stream,
                               bool format_json,
                               const Json_attributes &attribs) const {
-  using Print_func = void (Shell_console::*)(const char *) const;
+  using Print_func =
+      void (Shell_console::*)(const char *, const Json_attributes &) const;
   Print_func func = stream == Output_stream::STDOUT
                         ? &Shell_console::delegate_print
                         : &Shell_console::delegate_print_diag;
@@ -265,7 +269,7 @@ void Shell_console::raw_print(const std::string &text, Output_stream stream,
     const char *tag = stream == Output_stream::STDOUT ? "info" : "error";
     dump_json(tag, text, attribs);
   } else {
-    (this->*func)(text.c_str());
+    (this->*func)(text.c_str(), attribs);
   }
 }
 
@@ -315,111 +319,143 @@ std::string fit_screen(const std::string &text) {
 
 void Shell_console::print_diag(const std::string &text) const {
   std::string ftext = format_vars(text);
+
   if (use_json()) {
     dump_json("error", ftext);
   } else {
-    delegate_print_diag(ftext.c_str());
+    const auto safe_text =
+        mysqlshdk::textui::sanitize_utf8_terminal_text(ftext);
+    delegate_print_diag(safe_text.c_str());
   }
+
   if (shcore::current_logger()->log_allowed()) {
     shcore::Log_reentrant_protector lock;
-    log_debug("%s", mysqlshdk::textui::strip_colors(ftext).c_str());
+    log_debug("%s", mysqlshdk::textui::sanitize_and_strip_ansi(ftext).c_str());
   }
 }
 
 void Shell_console::print_error(const std::string &text,
                                 const Json_attributes &attribs) const {
   std::string ftext = format_vars(text);
+
   if (use_json()) {
     dump_json("error", ftext + "\n", attribs);
   } else {
+    const auto safe_text =
+        mysqlshdk::textui::sanitize_utf8_terminal_text(ftext);
     delegate_print_error(
-        (mysqlshdk::textui::error("ERROR: ") + ftext + "\n").c_str());
+        (mysqlshdk::textui::error("ERROR: ") + safe_text + "\n").c_str(),
+        attribs);
   }
+
   if (shcore::current_logger()->log_allowed()) {
     shcore::Log_reentrant_protector lock;
-    log_error("%s", mysqlshdk::textui::strip_colors(ftext).c_str());
+    log_error("%s", mysqlshdk::textui::sanitize_and_strip_ansi(ftext).c_str());
   }
 }
 
 void Shell_console::print_warning(const std::string &text,
                                   const Json_attributes &attribs) const {
   std::string ftext = format_vars(text);
+
   if (use_json()) {
     dump_json("warning", ftext + "\n", attribs);
   } else {
+    const auto safe_text =
+        mysqlshdk::textui::sanitize_utf8_terminal_text(ftext);
     delegate_print_error(
-        (mysqlshdk::textui::warning("WARNING: ") + ftext + "\n").c_str());
+        (mysqlshdk::textui::warning("WARNING: ") + safe_text + "\n").c_str(),
+        attribs);
   }
+
   if (shcore::current_logger()->log_allowed()) {
     shcore::Log_reentrant_protector lock;
-    log_warning("%s", mysqlshdk::textui::strip_colors(ftext).c_str());
+    log_warning("%s",
+                mysqlshdk::textui::sanitize_and_strip_ansi(ftext).c_str());
   }
 }
 
 void Shell_console::print_note(const std::string &text,
                                const Json_attributes &attribs) const {
   std::string ftext = format_vars(text);
+
   if (use_json()) {
     dump_json("note", ftext + "\n", attribs);
   } else {
+    const auto safe_text =
+        mysqlshdk::textui::sanitize_utf8_terminal_text(ftext);
     delegate_print_error(
-        (mysqlshdk::textui::notice("NOTE: ") + ftext + "\n").c_str());
+        (mysqlshdk::textui::notice("NOTE: ") + safe_text + "\n").c_str(),
+        attribs);
   }
+
   if (shcore::current_logger()->log_allowed()) {
     shcore::Log_reentrant_protector lock;
-    log_info("%s", mysqlshdk::textui::strip_colors(ftext).c_str());
+    log_info("%s", mysqlshdk::textui::sanitize_and_strip_ansi(ftext).c_str());
   }
 }
 
 void Shell_console::print_info(const std::string &text,
                                const Json_attributes &attribs) const {
   std::string ftext = format_vars(text);
+
   if (use_json()) {
     dump_json("info", ftext + "\n", attribs);
   } else {
-    delegate_print_error((ftext + "\n").c_str());
+    const auto safe_text =
+        mysqlshdk::textui::sanitize_utf8_terminal_text(ftext);
+    delegate_print_error((safe_text + "\n").c_str(), attribs);
   }
+
   if (shcore::current_logger()->log_allowed() && !text.empty()) {
     shcore::Log_reentrant_protector lock;
-    log_debug("%s", mysqlshdk::textui::strip_colors(ftext).c_str());
+    log_debug("%s", mysqlshdk::textui::sanitize_and_strip_ansi(ftext).c_str());
   }
 }
 
 void Shell_console::print_status(const std::string &text,
                                  const Json_attributes &attribs) const {
   std::string ftext = format_vars(text);
+
   if (use_json()) {
     dump_json("status", ftext + "\n", attribs);
   } else {
-    delegate_print_error((ftext + "\n").c_str());
+    const auto safe_text =
+        mysqlshdk::textui::sanitize_utf8_terminal_text(ftext);
+    delegate_print_error((safe_text + "\n").c_str(), attribs);
   }
+
   if (shcore::current_logger()->log_allowed() && !text.empty()) {
     shcore::Log_reentrant_protector lock;
-    log_debug("%s", mysqlshdk::textui::strip_colors(ftext).c_str());
+    log_debug("%s", mysqlshdk::textui::sanitize_and_strip_ansi(ftext).c_str());
   }
 }
 
 void Shell_console::print_para(const std::string &text) const {
   std::string ftext = format_vars(text);
+
   if (use_json()) {
     dump_json("info", ftext + "\n\n");
   } else {
-    delegate_print_error((fit_screen(ftext) + "\n\n").c_str());
+    const auto safe_text =
+        mysqlshdk::textui::sanitize_utf8_terminal_text(ftext);
+    delegate_print_error((fit_screen(safe_text) + "\n\n").c_str());
   }
+
   if (shcore::current_logger()->log_allowed() && !text.empty()) {
     shcore::Log_reentrant_protector lock;
-    log_debug2("%s", mysqlshdk::textui::strip_colors(ftext).c_str());
+    log_debug2("%s", mysqlshdk::textui::sanitize_and_strip_ansi(ftext).c_str());
   }
 }
 
 shcore::Prompt_result Shell_console::call_prompt(
     const std::string &text, const shcore::prompt::Prompt_options &options,
-    std::string *out_val, Validator validator,
+    std::string *out_val, Validator validator, const Json_attributes &attribs,
     shcore::Interpreter_delegate::Prompt func) const {
   shcore::Prompt_result result;
   bool valid = true;
   do {
-    result = (m_ideleg->*func)(text.c_str(), options, out_val);
+    result = (m_ideleg->*func)(text.c_str(), options, attribs, out_val);
 
     if (result == shcore::Prompt_result::Ok) {
       if (validator) {
@@ -438,7 +474,7 @@ shcore::Prompt_result Shell_console::call_prompt(
 shcore::Prompt_result Shell_console::prompt(
     const std::string &prompt, const shcore::prompt::Prompt_options &options,
     std::string *out_val) const {
-  return call_prompt(prompt, options, out_val, {},
+  return call_prompt(prompt, options, out_val, {}, {},
                      &shcore::Interpreter_delegate::prompt);
 }
 
@@ -446,7 +482,7 @@ shcore::Prompt_result Shell_console::prompt(
     const std::string &prompt, std::string *ret_val, Validator validator,
     shcore::prompt::Prompt_type type, const std::string &title,
     const std::vector<std::string> &description,
-    const std::string &default_value) const {
+    const std::string &default_value, const Json_attributes &attribs) const {
   // Other prompt types mus use their specific Shell_console function
   assert(type == shcore::prompt::Prompt_type::TEXT ||
          type == shcore::prompt::Prompt_type::PASSWORD ||
@@ -462,7 +498,7 @@ shcore::Prompt_result Shell_console::prompt(
 
   options.done();
 
-  return call_prompt(prompt, options, ret_val, validator,
+  return call_prompt(prompt, options, ret_val, validator, attribs,
                      &shcore::Interpreter_delegate::prompt);
 }
 
@@ -493,7 +529,7 @@ Prompt_answer Shell_console::confirm(
 
   std::string ans;
 
-  auto res = call_prompt(prompt, options, &ans, {},
+  auto res = call_prompt(prompt, options, &ans, {}, {},
                          &shcore::Interpreter_delegate::prompt);
 
   Prompt_answer final_ans = Prompt_answer::NONE;
@@ -532,7 +568,7 @@ bool Shell_console::select(const std::string &prompt_text, std::string *out_val,
 
   prompt_options.done();
 
-  call_prompt(prompt_text, prompt_options, out_val, validator,
+  call_prompt(prompt_text, prompt_options, out_val, validator, {},
               &shcore::Interpreter_delegate::prompt);
 
   // TODO(rennox): Not needed to validate anything as SELECT prompts always
@@ -542,11 +578,11 @@ bool Shell_console::select(const std::string &prompt_text, std::string *out_val,
 
 shcore::Prompt_result Shell_console::prompt_password(
     const std::string &prompt, std::string *out_val, Validator validator,
-    const std::string &title,
-    const std::vector<std::string> &description) const {
+    const std::string &title, const std::vector<std::string> &description,
+    const Json_attributes &attribs) const {
   return this->prompt(prompt, out_val, validator,
-                      shcore::prompt::Prompt_type::PASSWORD, title,
-                      description);
+                      shcore::prompt::Prompt_type::PASSWORD, title, description,
+                      "", attribs);
 }
 
 void Shell_console::print_value(const shcore::Value &value,
@@ -631,23 +667,27 @@ void Shell_console::remove_print_handler(shcore::Interpreter_print_handler *h) {
   m_print_handlers.remove(h);
 }
 
-void Shell_console::delegate_print(const char *msg) const {
-  delegate(msg, &shcore::Interpreter_print_handler::print);
+void Shell_console::delegate_print(const char *msg,
+                                   const Json_attributes &attribs) const {
+  delegate(msg, attribs, &shcore::Interpreter_print_handler::print);
 }
 
-void Shell_console::delegate_print_error(const char *msg) const {
-  delegate(msg, &shcore::Interpreter_print_handler::print_error);
+void Shell_console::delegate_print_error(const char *msg,
+                                         const Json_attributes &attribs) const {
+  delegate(msg, attribs, &shcore::Interpreter_print_handler::print_error);
 }
 
-void Shell_console::delegate_print_diag(const char *msg) const {
-  delegate(msg, &shcore::Interpreter_print_handler::print_diag);
+void Shell_console::delegate_print_diag(const char *msg,
+                                        const Json_attributes &attribs) const {
+  delegate(msg, attribs, &shcore::Interpreter_print_handler::print_diag);
 }
 
 void Shell_console::delegate(
-    const char *msg, shcore::Interpreter_print_handler::Print func) const {
+    const char *msg, const Json_attributes &attribs,
+    shcore::Interpreter_print_handler::Print func) const {
   for (auto it = m_print_handlers.crbegin(); it != m_print_handlers.crend();
        ++it) {
-    if ((*it->*func)(msg)) {
+    if ((*it->*func)(msg, attribs)) {
       return;
     }
   }
